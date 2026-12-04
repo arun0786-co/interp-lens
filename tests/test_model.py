@@ -97,3 +97,36 @@ def test_patterns_are_causal_and_normalised(pair):
     assert p.shape == (2, 4, 9, 9)
     torch.testing.assert_close(p.sum(-1), torch.ones(2, 4, 9))
     assert torch.all(p.triu(1) == 0)
+
+
+def test_patch_self_is_noop_and_head_patch_matches_hf_hook(pair):
+    hf, ours, tokens = pair
+    a, b = tokens[:1], tokens[1:]
+    la, ca = ours(a, keep_acts=True)
+    _, cb = ours(b, keep_acts=True)
+    L, H, dh = 3, 4, 8
+    z_a, m_a = torch.stack(ca["z"], 1), torch.stack(ca["mlp"], 1)
+    same, _ = ours(a, patch={"z_src": z_a, "z_mask": torch.ones(1, L, H, dtype=torch.bool),
+                             "mlp_src": m_a, "mlp_mask": torch.ones(1, L, dtype=torch.bool)})
+    torch.testing.assert_close(same, la, atol=1e-5, rtol=1e-5)
+
+    # patch head 2.1 with its z from run b; reference: hf hook that writes b's slice
+    z_b = torch.stack(cb["z"], 1)
+    mask = torch.zeros(1, L, H, dtype=torch.bool)
+    mask[0, 2, 1] = True
+    got, _ = ours(a, patch={"z_src": z_b, "z_mask": mask})
+    src = z_b[0, 2, 1]  # [t, dh]
+
+    def pre_hook(_mod, args):
+        (x,) = args
+        x = x.clone()
+        x[0, :, 1 * dh:2 * dh] = src
+        return (x,)
+
+    hk = hf.transformer.h[2].attn.c_proj.register_forward_pre_hook(pre_hook)
+    try:
+        ref = hf(a).logits
+    finally:
+        hk.remove()
+    torch.testing.assert_close(got, ref, atol=1e-4, rtol=1e-4)
+    assert (got - la).abs().max() > 1e-4

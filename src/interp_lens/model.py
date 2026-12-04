@@ -75,10 +75,19 @@ class Transformer(torch.nn.Module):
         mlp_scale: torch.Tensor | None = None,
         keep_patterns: bool = False,
         last_only: bool = False,
+        patch: dict | None = None,
+        keep_acts: bool = False,
     ) -> tuple[torch.Tensor, dict]:
         """tokens [b, t] -> logits [b, t, vocab] ([b, vocab] if last_only), cache.
 
         cache["pattern"][layer] is [b, heads, t_q, t_k] when keep_patterns is set.
+        cache["z"][layer] is [b, heads, t, d_head] and cache["mlp"][layer] is
+        [b, t, d_model] when keep_acts is set.
+
+        patch replaces activations with ones from another run (activation patching,
+        resample ablation). keys: "z_src" [b, L, H, t, d_head] with "z_mask" [b, L, H]
+        (bool), and "mlp_src" [b, L, t, d_model] with "mlp_mask" [b, L]. where the
+        mask is set the source activation is used; scales are applied after.
         """
         c, w = self.cfg, self.w
         b, t = tokens.shape
@@ -91,7 +100,8 @@ class Transformer(torch.nn.Module):
 
         x = w["embed.W_E"][tokens] + w["pos_embed.W_pos"][:t]
         mask = torch.ones(t, t, dtype=torch.bool).tril()
-        cache: dict = {"pattern": []}
+        cache: dict = {"pattern": [], "z": [], "mlp": []}
+        patch = patch or {}
         for l in range(c.n_layers):
             p = f"blocks.{l}"
             h = self._ln(x, f"{p}.ln1")
@@ -104,6 +114,11 @@ class Transformer(torch.nn.Module):
             if keep_patterns:
                 cache["pattern"].append(pattern)
             z = pattern @ v  # [b, h, t, d_head]
+            if "z_mask" in patch:
+                zm = patch["z_mask"][:, l, :, None, None]
+                z = torch.where(zm, patch["z_src"][:, l], z)
+            if keep_acts:
+                cache["z"].append(z)
             z = z * head_scale[:, l, :, None, None]
             attn_out = torch.einsum("bhte,hed->btd", z, w[f"{p}.attn.W_O"]) + w[f"{p}.attn.b_O"]
             x = x + attn_out
@@ -111,6 +126,10 @@ class Transformer(torch.nn.Module):
             h = self._ln(x, f"{p}.ln2")
             m = _act(h @ w[f"{p}.mlp.W_in"] + w[f"{p}.mlp.b_in"], c.act_fn)
             m = m @ w[f"{p}.mlp.W_out"] + w[f"{p}.mlp.b_out"]
+            if "mlp_mask" in patch:
+                m = torch.where(patch["mlp_mask"][:, l, None, None], patch["mlp_src"][:, l], m)
+            if keep_acts:
+                cache["mlp"].append(m)
             x = x + m * mlp_scale[:, l, None, None]
 
         if last_only:
