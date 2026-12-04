@@ -74,8 +74,9 @@ class Transformer(torch.nn.Module):
         head_scale: torch.Tensor | None = None,
         mlp_scale: torch.Tensor | None = None,
         keep_patterns: bool = False,
+        last_only: bool = False,
     ) -> tuple[torch.Tensor, dict]:
-        """tokens [b, t] -> logits [b, t, vocab], cache.
+        """tokens [b, t] -> logits [b, t, vocab] ([b, vocab] if last_only), cache.
 
         cache["pattern"][layer] is [b, heads, t_q, t_k] when keep_patterns is set.
         """
@@ -112,6 +113,8 @@ class Transformer(torch.nn.Module):
             m = m @ w[f"{p}.mlp.W_out"] + w[f"{p}.mlp.b_out"]
             x = x + m * mlp_scale[:, l, None, None]
 
+        if last_only:
+            x = x[:, -1]
         x = self._ln(x, "ln_final")
         logits = x @ w["unembed.W_U"] + w["unembed.b_U"]
         return logits, cache
