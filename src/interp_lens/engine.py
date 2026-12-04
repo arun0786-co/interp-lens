@@ -59,7 +59,7 @@ class Engine:
         return ids[0]
 
     def decode_each(self, ids: list[int]) -> list[str]:
-        return [self.tok.decode([i]) for i in ids]
+        return [self.tok.decode([i], skip_special_tokens=False) for i in ids]
 
     # interventions
 
