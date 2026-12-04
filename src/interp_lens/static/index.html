@@ -1,0 +1,216 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>interp-lens</title>
+<style>
+  :root { --fg:#1a1a1a; --muted:#6b6b6b; --line:#ddd; --accent:#1f5fbf; --neg:#c0392b; }
+  * { box-sizing: border-box; }
+  body { font: 14px/1.4 -apple-system, "Helvetica Neue", Arial, sans-serif; color: var(--fg); margin: 12px 16px; background:#fff; }
+  h1 { font-size: 16px; margin: 0 0 8px; }
+  h2 { font-size: 14px; margin: 0 0 6px; }
+  .bar { display:flex; flex-wrap:wrap; gap:8px; align-items:end; padding-bottom:8px; border-bottom:1px solid var(--line); }
+  label { display:flex; flex-direction:column; font-size:12px; color:var(--muted); gap:2px; }
+  input, select, button { font: inherit; padding:4px 6px; border:1px solid #bbb; border-radius:3px; background:#fff; }
+  input.prompt { width: 460px; }
+  input.short { width: 90px; }
+  button { cursor:pointer; }
+  button.primary { background: var(--accent); color:#fff; border-color: var(--accent); }
+  .row { display:flex; gap:24px; margin-top:12px; align-items:flex-start; }
+  .panel { min-width: 300px; }
+  .readout { font-variant-numeric: tabular-nums; }
+  .readout b { font-size: 18px; }
+  .muted { color: var(--muted); font-size: 12px; }
+  .chips span { display:inline-block; border:1px solid var(--accent); color:var(--accent); border-radius:10px; padding:1px 8px; margin:2px 4px 2px 0; cursor:pointer; font-size:12px; }
+  table.top { border-collapse: collapse; font-size: 12px; }
+  table.top td { padding: 1px 6px; }
+  svg text { font-size: 10px; fill: var(--fg); }
+  .cell { cursor: pointer; stroke: #fff; }
+  .cell.sel { stroke: #000; stroke-width: 2; }
+  .cell.pinned { stroke: var(--accent); stroke-width: 2; }
+  #tip { position: fixed; pointer-events:none; background:#fff; border:1px solid #999; padding:2px 6px; font-size:12px; display:none; }
+  .err { color: var(--neg); }
+</style>
+</head>
+<body>
+<h1>interp-lens</h1>
+<div class="bar">
+  <label>model <select id="model"></select></label>
+  <label>example <select id="example"></select></label>
+  <label>prompt <input id="prompt" class="prompt"></label>
+  <label>answer <input id="answer" class="short"></label>
+  <label>foil <input id="foil" class="short"></label>
+  <label>session <input id="session" class="short" value="anon"></label>
+  <button class="primary" id="go">run</button>
+</div>
+<div id="err" class="err"></div>
+
+<div class="row">
+  <div class="panel readout">
+    <h2>output</h2>
+    <div>metric (logit answer - foil): <b id="metric">-</b></div>
+    <div class="muted">with pinned interventions; clean = <span id="clean">-</span></div>
+    <table class="top" id="top"></table>
+    <h2 style="margin-top:10px">pinned</h2>
+    <div class="chips" id="chips"><span class="muted" style="border:none">none (click "pin" in the head view, or click an mlp cell)</span></div>
+    <button id="clear">clear pins</button>
+  </div>
+
+  <div class="panel">
+    <h2>macro: zero-ablation effect on metric</h2>
+    <div class="muted">rows are layers, columns are heads, last column is the mlp. red = ablating lowers the metric. click a head to open it.</div>
+    <svg id="grid"></svg>
+    <div class="muted" id="macroinfo"></div>
+  </div>
+
+  <div class="panel" id="meso">
+    <h2 id="mesotitle">meso: pick a head</h2>
+    <div id="mesoctl" style="display:none">
+      <label>scale <input type="range" id="scale" min="0" max="2" step="0.1" value="0"></label>
+      <span id="scaleval">0.0</span>
+      <button id="ablate">ablate</button>
+      <button id="reset">reset</button>
+      <button id="pin">pin</button>
+      <div class="readout">metric before <b id="before">-</b> after <b id="after">-</b></div>
+      <table class="top" id="toptwo"></table>
+    </div>
+    <svg id="attn"></svg>
+  </div>
+</div>
+<div id="tip"></div>
+
+<script>
+const $ = id => document.getElementById(id);
+const S = { info: null, pins: [], sel: null, macro: null };
+
+async function api(path, body) {
+  const r = await fetch(path, body ? { method: "POST", headers: {"content-type": "application/json"}, body: JSON.stringify(body) } : {});
+  const j = await r.json();
+  if (!r.ok) throw new Error(j.detail ? JSON.stringify(j.detail) : r.statusText);
+  return j;
+}
+function q(extra) {
+  return Object.assign({ model: $("model").value, prompt: $("prompt").value, answer: $("answer").value,
+    foil: $("foil").value || null, interventions: S.pins, session: $("session").value }, extra || {});
+}
+function color(v, m) {
+  const t = Math.max(-1, Math.min(1, v / (m || 1)));
+  const a = Math.abs(t);
+  const [r, g, b] = t < 0 ? [192, 57, 43] : [31, 95, 191];
+  return `rgb(${Math.round(255 - a * (255 - r))},${Math.round(255 - a * (255 - g))},${Math.round(255 - a * (255 - b))})`;
+}
+function tip(e, text) { const t = $("tip"); t.style.display = text ? "block" : "none"; t.textContent = text || ""; t.style.left = (e.clientX + 12) + "px"; t.style.top = (e.clientY + 12) + "px"; }
+function topTable(el, rows, rows2) {
+  el.innerHTML = rows.map((r, i) => `<tr><td>${JSON.stringify(r.token)}</td><td>${r.prob.toFixed(3)}</td>` +
+    (rows2 ? `<td>&rarr;</td><td>${JSON.stringify(rows2[i].token)}</td><td>${rows2[i].prob.toFixed(3)}</td>` : "") + "</tr>").join("");
+}
+function pinKey(p) { return p.kind === "head" ? `a${p.layer}.${p.head}` : `m${p.layer}`; }
+function renderPins() {
+  $("chips").innerHTML = S.pins.length ? S.pins.map((p, i) => `<span data-i="${i}" title="click to remove">${pinKey(p)} x${p.scale}</span>`).join("") : '<span class="muted" style="border:none">none</span>';
+  [...$("chips").children].forEach(c => c.onclick = () => { if (c.dataset.i !== undefined) { S.pins.splice(+c.dataset.i, 1); refresh(); } });
+}
+function togglePin(p) {
+  const k = pinKey(p), i = S.pins.findIndex(x => pinKey(x) === k);
+  if (i >= 0) S.pins.splice(i, 1); else S.pins.push(p);
+  refresh();
+}
+
+function drawGrid(m) {
+  const cfg = S.info.models[$("model").value].cfg;
+  const L = cfg.n_layers, H = cfg.n_heads, cw = Math.max(14, Math.min(28, 340 / (H + 1))), ch = 18, ox = 28, oy = 16;
+  const all = m.heads.flat().concat(m.mlps).map(Math.abs), mx = Math.max(...all, 1e-6);
+  const svg = $("grid"); svg.setAttribute("width", ox + (H + 1) * cw + 10); svg.setAttribute("height", oy + L * ch + 4);
+  let s = "";
+  for (let h = 0; h < H; h++) s += `<text x="${ox + h * cw + cw / 2}" y="11" text-anchor="middle">${h}</text>`;
+  s += `<text x="${ox + H * cw + cw / 2}" y="11" text-anchor="middle">mlp</text>`;
+  const pinned = new Set(S.pins.map(pinKey));
+  for (let l = 0; l < L; l++) {
+    s += `<text x="${ox - 6}" y="${oy + l * ch + 13}" text-anchor="end">${l}</text>`;
+    for (let h = 0; h <= H; h++) {
+      const isM = h === H, v = isM ? m.mlps[l] : m.heads[l][h], key = isM ? `m${l}` : `a${l}.${h}`;
+      const cls = "cell" + (pinned.has(key) ? " pinned" : "") + (S.sel && !isM && S.sel[0] === l && S.sel[1] === h ? " sel" : "");
+      s += `<rect class="${cls}" data-l="${l}" data-h="${h}" data-v="${v}" data-k="${key}" x="${ox + h * cw + (isM ? 4 : 0)}" y="${oy + l * ch}" width="${cw}" height="${ch}" fill="${color(v, mx)}"/>`;
+    }
+  }
+  svg.innerHTML = s;
+  svg.querySelectorAll("rect").forEach(r => {
+    r.onmousemove = e => tip(e, `${r.dataset.k}: ${(+r.dataset.v).toFixed(3)}`);
+    r.onmouseleave = e => tip(e, "");
+    r.onclick = () => { const l = +r.dataset.l, h = +r.dataset.h; if (h === H) togglePin({ kind: "mlp", layer: l, scale: 0 }); else openHead(l, h); };
+  });
+  $("macroinfo").textContent = `base metric ${m.base.toFixed(3)}, ${L * (H + 1)} ablations in ${(m.seconds * 1000).toFixed(0)} ms, color scale +-${mx.toFixed(2)}`;
+}
+
+function drawAttn(r) {
+  const T = r.tokens.length, c = Math.max(8, Math.min(22, 420 / T)), ox = 90, oy = 90;
+  const svg = $("attn"); svg.setAttribute("width", ox + T * c + 10); svg.setAttribute("height", oy + T * c + 10);
+  let s = "";
+  r.tokens.forEach((t, i) => {
+    s += `<text x="${ox - 4}" y="${oy + i * c + c * 0.7}" text-anchor="end">${esc(t)}</text>`;
+    s += `<text transform="translate(${ox + i * c + c * 0.7},${oy - 4}) rotate(-60)">${esc(t)}</text>`;
+  });
+  for (let i = 0; i < T; i++) for (let j = 0; j <= i; j++) {
+    const v = r.pattern[i][j];
+    s += `<rect x="${ox + j * c}" y="${oy + i * c}" width="${c}" height="${c}" fill="${color(v, 1)}" data-v="${v}" data-q="${i}" data-k="${j}"/>`;
+  }
+  s += `<rect x="${ox}" y="${oy + (T - 1) * c}" width="${T * c}" height="${c}" fill="none" stroke="#000"/>`;
+  svg.innerHTML = s;
+  svg.querySelectorAll("rect[data-v]").forEach(x => {
+    x.onmousemove = e => tip(e, `${JSON.stringify(r.tokens[+x.dataset.q])} -> ${JSON.stringify(r.tokens[+x.dataset.k])}: ${(+x.dataset.v).toFixed(3)}`);
+    x.onmouseleave = e => tip(e, "");
+  });
+}
+function esc(t) { return t.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/\n/g, "\\n"); }
+
+let timer = null;
+async function openHead(l, h) {
+  S.sel = [l, h];
+  $("mesoctl").style.display = "block";
+  $("mesotitle").textContent = `meso: head ${l}.${h} (query rows, key columns; last row boxed)`;
+  if (S.macro) drawGrid(S.macro);
+  await headQuery();
+}
+async function headQuery() {
+  if (!S.sel) return;
+  try {
+    const r = await api("/api/head", q({ layer: S.sel[0], head: S.sel[1], scale: +$("scale").value }));
+    $("before").textContent = r.before.metric.toFixed(3); $("after").textContent = r.after.metric.toFixed(3);
+    topTable($("toptwo"), r.before.top, r.after.top);
+    drawAttn(r); $("err").textContent = "";
+  } catch (e) { $("err").textContent = e.message; }
+}
+
+async function refresh() {
+  renderPins();
+  try {
+    const [clean, cur, m] = await Promise.all([api("/api/run", q({ interventions: [] })), api("/api/run", q()), api("/api/macro", q())]);
+    $("clean").textContent = clean.metric.toFixed(3); $("metric").textContent = cur.metric.toFixed(3);
+    topTable($("top"), cur.top);
+    S.macro = m; drawGrid(m); $("err").textContent = "";
+    if (S.sel) headQuery();
+  } catch (e) { $("err").textContent = e.message; }
+}
+
+function setExample(k) { const ex = S.info.examples[k]; $("prompt").value = ex.prompt; $("answer").value = ex.answer; $("foil").value = ex.foil; }
+async function init() {
+  S.info = await api("/api/info");
+  $("model").innerHTML = Object.keys(S.info.models).map(m => `<option>${m}</option>`).join("");
+  $("example").innerHTML = Object.keys(S.info.examples).map(k => `<option>${k}</option>`).join("");
+  setExample($("example").value);
+  $("example").onchange = () => { setExample($("example").value); refresh(); };
+  $("model").onchange = () => { S.pins = []; S.sel = null; $("mesoctl").style.display = "none"; $("attn").innerHTML = ""; refresh(); };
+  $("go").onclick = refresh;
+  $("clear").onclick = () => { S.pins = []; refresh(); };
+  $("scale").oninput = () => { $("scaleval").textContent = (+$("scale").value).toFixed(1); clearTimeout(timer); timer = setTimeout(headQuery, 120); };
+  $("ablate").onclick = () => { $("scale").value = 0; $("scale").oninput(); };
+  $("reset").onclick = () => { $("scale").value = 1; $("scale").oninput(); };
+  $("pin").onclick = () => { if (S.sel) togglePin({ kind: "head", layer: S.sel[0], head: S.sel[1], scale: +$("scale").value }); };
+  const p = new URLSearchParams(location.search);
+  if (p.get("model")) $("model").value = p.get("model");
+  await refresh();
+  if (p.get("head")) { const [l, h] = p.get("head").split(".").map(Number); openHead(l, h); }
+}
+init().catch(e => $("err").textContent = e.message);
+</script>
+</body>
+</html>
