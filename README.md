@@ -31,8 +31,9 @@ new engine.
   mental demand and prompt authorship, not task speed or circuit finding.
 - LM Transparency Tool (Tufanov et al., ACL 2024 demos), https://arxiv.org/abs/2404.07004 :
   information-flow graph with drill-down to heads and ffn neurons.
-- Neuronpedia + circuit-tracer, https://www.anthropic.com/research/open-source-circuit-tracing :
-  no-code attribution graphs with steering and interventions.
+- Neuronpedia (https://github.com/hijohnnylin/neuronpedia) + circuit-tracer
+  (https://github.com/decoderesearch/circuit-tracer): no-code attribution graphs
+  with steering and interventions.
 - T3-Vis (Li et al., 2021), https://arxiv.org/abs/2108.13587 : live head pruning in a ui.
 - Transformer Explainer (Cho et al.), https://arxiv.org/abs/2408.04619 : live gpt-2 in
   the browser; its study is about learning, n=90.
