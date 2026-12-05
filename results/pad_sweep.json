@@ -1,0 +1,60 @@
+{
+ "n": 60,
+ "seed": 0,
+ "rows": [
+  {
+   "length": 20,
+   "n": 57,
+   "skipped": 3,
+   "acc": 0.053
+  },
+  {
+   "length": 21,
+   "n": 60,
+   "skipped": 0,
+   "acc": 0.133
+  },
+  {
+   "length": 22,
+   "n": 60,
+   "skipped": 0,
+   "acc": 0.167
+  },
+  {
+   "length": 23,
+   "n": 60,
+   "skipped": 0,
+   "acc": 0.3
+  },
+  {
+   "length": 24,
+   "n": 60,
+   "skipped": 0,
+   "acc": 1.0
+  },
+  {
+   "length": 25,
+   "n": 60,
+   "skipped": 0,
+   "acc": 0.317
+  },
+  {
+   "length": 26,
+   "n": 60,
+   "skipped": 0,
+   "acc": 0.283
+  },
+  {
+   "length": 27,
+   "n": 60,
+   "skipped": 0,
+   "acc": 0.067
+  },
+  {
+   "length": 28,
+   "n": 60,
+   "skipped": 0,
+   "acc": 0.033
+  }
+ ]
+}
