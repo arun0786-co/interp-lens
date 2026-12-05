@@ -30,19 +30,26 @@ what they check:
 `docs/img/ui-gpt2.png` and `docs/img/ui-interpbench-ioi.png`, rendered with
 headless chrome (`--headless=new --virtual-time-budget=15000`) against the live
 server. looked at both. macro grid, head view and top-5 tables render; a full
-macro query on gpt-2 small (156 ablations) took 0.8-1.5 s through the server.
+macro query on gpt-2 small (156 ablations) took 0.8-1.5 s through the server
+(read off by hand, not logged; the in-process median is 0.62 s, see below).
 
 ## InterpBench ioi input format
 
 the model predicted the repeated name (wrong) on plain prompts. reading the
 iit code (`iit/tasks/ioi/ioi_dataset_tl.py`, `IOIDatasetWrapper`) shows prompts
 are bos-prefixed, left-padded with `<|endoftext|>` to the longest template, and
-the final IO token is dropped. sweep of total input length on 60 BABA prompts,
-top-1 = IO accuracy:
+the final IO token is dropped. sweep of total input length on 60 BABA prompts
+(the pilot's prompt generator, seed 0), top-1 = IO accuracy
+(`scripts/pad_sweep.py`, `results/pad_sweep.json`):
 
 | total length | 20 | 21 | 22 | 23 | **24** | 25 | 26 | 27 | 28 |
 |---|---|---|---|---|---|---|---|---|---|
-| acc | 0.12 | 0.30 | 0.15 | 0.32 | **1.00** | 0.32 | 0.27 | 0.15 | 0.03 |
+| acc | 0.05 | 0.13 | 0.17 | 0.30 | **1.00** | 0.32 | 0.28 | 0.07 | 0.03 |
+
+at length 20, 3 of the 60 prompts are too long and are skipped. the first
+version of this table came from an unsaved ad hoc sweep with different per-length
+values; the script above replaces it. the conclusion (1.00 at 24, at most 0.32
+elsewhere) is the same.
 
 so the loader pads to 24. the model has learned absolute positions.
 
@@ -50,7 +57,7 @@ so the loader pads to 24. the model has learned absolute positions.
 
 ```
 .venv/bin/python scripts/pilot_ioi.py --n 100 --out results/pilot_ioi.json
-# wall 2 min 50 s, cpu
+# wall about 2 min 50 s, cpu (wall_seconds in the json: 158 s gpt-2, 11 s InterpBench, model loads included)
 ```
 
 100 prompts from the 15 BABA templates in the iit repo, seed 0. metric = logit
@@ -58,6 +65,10 @@ of IO minus logit of S at the last position. for each prompt, every head and
 mlp is ablated alone, two ways: zero, and resample (activation from a prompt
 with the same template and nouns but 2 new names). numbers are the mean change
 in the metric over the 100 prompts. full table in `results/pilot_ioi.json`.
+
+rerun check: `scripts/pilot_ioi.py --n 100 --models interpbench-ioi` was rerun
+later the same day and reproduced every InterpBench score, rank, precision and
+auroc in the json exactly; only the timings differed (the machine was busy).
 
 ### gpt-2 small (sanity check of the macro view)
 
