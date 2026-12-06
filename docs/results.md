@@ -1,7 +1,7 @@
 # results
 
-all numbers here are **pilot** numbers from one machine (apple silicon, cpu
-only, torch 2.15.0), 2026-12-05.
+all numbers here are **pilot** numbers. 2026-12-05 sections: one machine (apple
+silicon, cpu only, torch 2.15.0). the tracr section: Ada cluster, cpu only, 2026-12-06.
 
 ## tests
 
@@ -115,15 +115,100 @@ kill criterion for the ioi case, so ioi cannot be a study task as-is (it can
 be the warm-up). caveats: one case, node level only, and the ranking used the
 known k=4 for precision@4 (auroc does not).
 
+## tracr cases, ablation ranking and eap (`scripts/rank_cases.py`, **pilot**)
+
+run on the Ada cluster (cpu only, 4 cores, torch 2.14.1), 2026-12-06. not on the mac.
+
+```
+ada-connect submit --push jobs/export_tracr.sh 3,4,13,21,2,97 200      # job 118479, wall 287 s (sacct 00:04:49)
+ada-connect submit --push jobs/rank_cases.sh --cases 3,4,13,21,2,97 --ioi --n 200 --out results/rank_cases.json
+                                                                         # job 118497, script wall 166.6 s (sacct 00:02:59)
+```
+
+`jobs/export_tracr.sh` builds a separate tracr env (jax cpu, dm-haiku, the
+FlyingPumba tracr fork at 98f4910, InterpBench at 220791e), compiles each
+case's RASP program the way `TracrBenchmarkCase.get_tracr_output` does, and
+writes its vocab, output labels and 200 clean (seed 42) and 200 corrupt (seed
+43) inputs with the compiled tracr model's outputs as targets. the compiled
+tracr model matched the RASP program on every clean input of every case. the
+first export (job 118077) failed: the fork's `TracrOutput` has `.model`, not
+`.assembled_model`.
+
+per case: the InterpBench siit model is loaded with that vocab; every head and
+mlp is zero-ablated or resampled (from the corrupt input with the same index)
+alone; EAP (gradient on the clean input, corrupt minus clean activations) scores
+every edge; all are scored against `edges.pkl` (q/k/v promoted to the head).
+metric: mean log-prob of the target class (categorical), minus mse (numerical),
+logit diff for ioi. ioi here uses 200 prompts, so its numbers differ slightly
+from the 100-prompt pilot above.
+
+| case | layers x heads | clean acc | k nodes | known-k f1 zero / res | hidden-k gap f1 zero / res | hidden-k log-gap f1 zero / res | eap node f1 (known k) | k edges | eap edge f1 (known k) | eap edge auroc | nodes of top-k eap edges f1 |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| 3 frac of x | 2x4 | 1.000 | 2 | 1.00 / 1.00 | 1.00 / 1.00 | 0.80 / 1.00 | 1.00 | 4 | 0.75 | 0.99 | 0.80 |
+| 4 open minus close | 2x4 | 1.000 | 4 | 1.00 / 1.00 | 0.67 / 0.67 | 0.67 / 1.00 | 1.00 | 8 | 0.88 | 0.96 | 1.00 |
+| 13 trend | 2x4 | **0.132** | 4 | 1.00 / 1.00 | 0.67 / 0.67 | 1.00 / 1.00 | 1.00 | 6 | 0.83 | 0.99 | 1.00 |
+| 21 unique tokens | 4x4 | 0.999 | 4 | 1.00 / 1.00 | 0.40 / 0.40 | 0.35 / 1.00 | 0.25 | 6 | 0.00 | 0.67 | 0.36 |
+| 2 reverse | 4x4 | 1.000 | 5 | 1.00 / 0.80 | 0.33 / 0.33 | 0.75 / 0.33 | 0.40 | 9 | 0.56 | 0.93 | 0.80 |
+| 97 scale by max | 3x4 | 1.000 | 6 | 0.83 / 1.00 | 0.29 / 0.29 | 0.91 / 0.91 | 0.83 | 11 | 0.64 | 0.88 | 0.91 |
+| ioi | 6x4 | 1.000 | 4 | 1.00 / 1.00 | 0.40 / 0.40 | 0.24 / 1.00 | 0.25 | 7 | 0.00 | 0.82 | 0.40 |
+
+known-k f1 is precision at the true number of nodes. hidden-k cuts the sorted
+|scores| at the largest drop (gap) or the largest drop in log |score| (log gap).
+full rankings, scores and ground-truth ranks are in `results/rank_cases.json`.
+per-case time on 4 cores: ablation 0.1-1.7 s and eap 0.03-0.4 s for the tracr
+cases; ioi 64 s and 4 s (200 prompts of 24 tokens).
+
+### case 13 is not usable yet
+
+the loaded case 13 model gets 13% of positions right against the exported
+targets (chance is about 33%; corrupt set 12%). its clean metric is -76.8, so
+the ablation numbers for 13 measure damage to a model that already fails. the
+other five tracr cases are at 0.999-1.000, so the loader and vocab path work in
+general. in `meta.json`, case 13 is the only one of the six trained for 500
+epochs (the others 1000-2000), but case 4 has the same `strict_` style meta
+and works, so that alone does not explain it. possible causes: a different
+label order or vocab at training time, or an undertrained model. not resolved:
+`scripts/check_case.py` (per-position accuracy, causal on and off, every output
+label permutation) is written but its Ada job could not be submitted, because
+other jobs filled the per-user submit limit (QOSMaxSubmitJobPerUserLimit).
+until that runs, 13 is excluded from every conclusion below.
+
+### what this does to the study
+
+- **known k (the pre-registered selection rule): no case qualifies.** on all 7
+  cases (6 tracr incl. 13, plus ioi), zero or resample ablation reaches node f1
+  1.0 at the true k. each one alone misses once: zero gets 0.83 on 97 (a0.0 at
+  rank 8), resample gets 0.80 on 2 (m1 at rank 6). a person with the macro view
+  who is told k needs only to read the sorted list, as on ioi.
+- **hidden k is harder, but a simple cut gets most of the way.** the plain gap
+  cut usually keeps only the 1-2 largest nodes (f1 0.29-0.67 on 6 of 7 cases).
+  the log-gap cut on resample ablation gives f1 1.0 on 3, 4, 13, 21 and ioi.
+  the best of the four cuts stays below 1.0 only on case 2 (0.75) and case 97
+  (0.91). so under hidden k, 2 and 97 qualify; 4 are needed.
+- **EAP is worse than single-node ablation here, not better.** eap node f1 at
+  known k is 0.25 on 21 and ioi, 0.40 on 2; eap edge f1 at known k is 0.00 on 21
+  and ioi and at most 0.88 elsewhere. on ioi the top eap edges sit in later
+  layers (a4.1->m4, m0->out, m5->out) and the ground-truth a1.1->a2.1 ranks 278
+  of 460. this is the linear approximation with a corrupt input that changes
+  only names (ioi) or every token (tracr); it is a fair baseline as specified,
+  not a tuned one. ACDC is still not run.
+- read: "find the nodes" is moot on these cases whenever k is known, and close to
+  moot when it is hidden. "find the edges" is not solved by EAP here, but people
+  in either condition only ablate nodes, so an edge task would test a feature
+  the ui does not have. the role-naming fallback (docs/study.md) becomes the
+  main task, with hidden-k node finding on 2 and 97 as a secondary task.
+
+caveats: one seed, 200 inputs, one corrupt distribution per case (uniform
+resample for tracr), node level for the ablation ranking, case 13 unresolved.
+
 ## did not run, and why
 
-- **ACDC / EAP baselines**: not implemented. they need gradients (EAP) or a
-  graph-level patching loop (ACDC); the forward here is `no_grad`. next step,
-  probably via the InterpBench / auto-circuit code in a separate env.
-- **tracr-derived InterpBench cases**: not loaded. they use their own small
-  vocabularies and some are attention-only; the loader raises
-  `NotImplementedError` for non-gpt2 tokenizers. each case is about 30 KB, so
-  it is a code gap, not a download one.
+- **ACDC**: not run. EAP is run (above, in `src/interp_lens/circuits.py`,
+  checked against first-order patch effects in `tests/test_circuits.py`).
+- **tracr cases beyond 3, 4, 13, 21, 2, 97**: not loaded. attention-only cases
+  and non-standard positional embeddings still raise `NotImplementedError`.
+- **case 13 diagnosis**: `scripts/check_case.py` written, Ada job not yet run
+  (submit limit).
 - **llm agent baseline**: not run; needs the notebook helpers and a fixed local model.
 - **nnsight**: not used (see README). no remote or mps runs; nothing here was heavy.
 - **human study**: not run; needs irb approval first (docs/study.md).
