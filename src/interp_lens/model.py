@@ -29,8 +29,9 @@ class Config:
     d_vocab: int
     n_ctx: int = 1024
     act_fn: str = "gelu_new"
-    normalization: str = "LN"  # "LN" (with weights) or "LNPre" (no weights, folded)
+    normalization: str = "LN"  # "LN" (with weights), "LNPre" (no weights, folded) or "none"
     eps: float = 1e-5
+    causal: bool = True  # False for the bidirectional tracr cases
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -61,6 +62,8 @@ class Transformer(torch.nn.Module):
         assert self.w["blocks.0.mlp.W_in"].shape == (c.d_model, c.d_mlp)
 
     def _ln(self, x: torch.Tensor, prefix: str) -> torch.Tensor:
+        if self.cfg.normalization == "none":
+            return x
         x = x - x.mean(-1, keepdim=True)
         x = x / (x.pow(2).mean(-1, keepdim=True) + self.cfg.eps).sqrt()
         if self.cfg.normalization == "LN":
@@ -68,7 +71,10 @@ class Transformer(torch.nn.Module):
         return x
 
     @torch.no_grad()
-    def forward(
+    def forward(self, tokens: torch.Tensor, *args, **kwargs) -> tuple[torch.Tensor, dict]:
+        return self.run(tokens, *args, **kwargs)
+
+    def run(
         self,
         tokens: torch.Tensor,
         head_scale: torch.Tensor | None = None,
@@ -77,6 +83,7 @@ class Transformer(torch.nn.Module):
         last_only: bool = False,
         patch: dict | None = None,
         keep_acts: bool = False,
+        split: dict | None = None,
     ) -> tuple[torch.Tensor, dict]:
         """tokens [b, t] -> logits [b, t, vocab] ([b, vocab] if last_only), cache.
 
@@ -88,6 +95,14 @@ class Transformer(torch.nn.Module):
         resample ablation). keys: "z_src" [b, L, H, t, d_head] with "z_mask" [b, L, H]
         (bool), and "mlp_src" [b, L, t, d_model] with "mlp_mask" [b, L]. where the
         mask is set the source activation is used; scales are applied after.
+
+        split gives every node its own copy of its input so gradients can be taken per
+        node (edge attribution patching). keys: "q", "k", "v" [b, L, H, t, d_model],
+        "mlp" [b, L, t, d_model], "out" [b, t, d_model]; each is added to the residual
+        stream that node reads (before its layer norm). zeros leave the output unchanged.
+        with split set, cache["embed"] [b, t, d_model], cache["result"][layer]
+        [b, H, t, d_model] (per-head output, without b_O) and cache["mlp"] are kept.
+        forward() is no_grad; call run() directly under autograd.
         """
         c, w = self.cfg, self.w
         b, t = tokens.shape
@@ -99,15 +114,26 @@ class Transformer(torch.nn.Module):
         mlp_scale = mlp_scale.expand(b, -1).float()
 
         x = w["embed.W_E"][tokens] + w["pos_embed.W_pos"][:t]
-        mask = torch.ones(t, t, dtype=torch.bool).tril()
-        cache: dict = {"pattern": [], "z": [], "mlp": []}
+        if c.causal:
+            mask = torch.ones(t, t, dtype=torch.bool).tril()
+        else:
+            mask = torch.ones(t, t, dtype=torch.bool)
+        cache: dict = {"pattern": [], "z": [], "mlp": [], "result": []}
+        if split is not None:
+            cache["embed"] = x
         patch = patch or {}
         for l in range(c.n_layers):
             p = f"blocks.{l}"
-            h = self._ln(x, f"{p}.ln1")
-            q = torch.einsum("btd,hde->bhte", h, w[f"{p}.attn.W_Q"]) + w[f"{p}.attn.b_Q"][None, :, None]
-            k = torch.einsum("btd,hde->bhte", h, w[f"{p}.attn.W_K"]) + w[f"{p}.attn.b_K"][None, :, None]
-            v = torch.einsum("btd,hde->bhte", h, w[f"{p}.attn.W_V"]) + w[f"{p}.attn.b_V"][None, :, None]
+            if split is None:
+                h = self._ln(x, f"{p}.ln1")
+                hq = hk = hv = h
+                eq = "btd,hde->bhte"
+            else:
+                hq, hk, hv = (self._ln(x[:, None] + split[n][:, l], f"{p}.ln1") for n in "qkv")
+                eq = "bhtd,hde->bhte"
+            q = torch.einsum(eq, hq, w[f"{p}.attn.W_Q"]) + w[f"{p}.attn.b_Q"][None, :, None]
+            k = torch.einsum(eq, hk, w[f"{p}.attn.W_K"]) + w[f"{p}.attn.b_K"][None, :, None]
+            v = torch.einsum(eq, hv, w[f"{p}.attn.W_V"]) + w[f"{p}.attn.b_V"][None, :, None]
             scores = q @ k.transpose(-1, -2) / math.sqrt(c.d_head)
             scores = scores.masked_fill(~mask, float("-inf"))
             pattern = scores.softmax(-1)
@@ -120,18 +146,25 @@ class Transformer(torch.nn.Module):
             if keep_acts:
                 cache["z"].append(z)
             z = z * head_scale[:, l, :, None, None]
-            attn_out = torch.einsum("bhte,hed->btd", z, w[f"{p}.attn.W_O"]) + w[f"{p}.attn.b_O"]
+            if split is None:
+                attn_out = torch.einsum("bhte,hed->btd", z, w[f"{p}.attn.W_O"]) + w[f"{p}.attn.b_O"]
+            else:
+                result = torch.einsum("bhte,hed->bhtd", z, w[f"{p}.attn.W_O"])
+                cache["result"].append(result)
+                attn_out = result.sum(1) + w[f"{p}.attn.b_O"]
             x = x + attn_out
 
-            h = self._ln(x, f"{p}.ln2")
+            h = self._ln(x if split is None else x + split["mlp"][:, l], f"{p}.ln2")
             m = _act(h @ w[f"{p}.mlp.W_in"] + w[f"{p}.mlp.b_in"], c.act_fn)
             m = m @ w[f"{p}.mlp.W_out"] + w[f"{p}.mlp.b_out"]
             if "mlp_mask" in patch:
                 m = torch.where(patch["mlp_mask"][:, l, None, None], patch["mlp_src"][:, l], m)
-            if keep_acts:
+            if keep_acts or split is not None:
                 cache["mlp"].append(m)
             x = x + m * mlp_scale[:, l, None, None]
 
+        if split is not None:
+            x = x + split["out"]
         if last_only:
             x = x[:, -1]
         x = self._ln(x, "ln_final")
