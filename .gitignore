@@ -9,3 +9,5 @@ logs/
 *.bin
 .bridge/
 .DS_Store
+.ada/
+.adaignore
