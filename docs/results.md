@@ -167,11 +167,24 @@ other five tracr cases are at 0.999-1.000, so the loader and vocab path work in
 general. in `meta.json`, case 13 is the only one of the six trained for 500
 epochs (the others 1000-2000), but case 4 has the same `strict_` style meta
 and works, so that alone does not explain it. possible causes: a different
-label order or vocab at training time, or an undertrained model. not resolved:
-`scripts/check_case.py` (per-position accuracy, causal on and off, every output
-label permutation) is written but its Ada job could not be submitted, because
-other jobs filled the per-user submit limit (QOSMaxSubmitJobPerUserLimit).
-until that runs, 13 is excluded from every conclusion below.
+label order or vocab at training time, or an undertrained model.
+
+diagnosis, `ada-connect submit jobs/check_case.sh --case 13` (Ada job 118569,
+cpu, a few seconds; it waited about 25 min for a submit slot because other jobs
+filled QOSMaxSubmitJobPerUserLimit):
+
+| attention | acc | best label permutation | pred[i] = target[i-1] | pred[i] = target[i+1] |
+|---|---|---|---|---|
+| bidirectional (as the case says) | 0.132 | 0.779 (swap increasing/decreasing) | 0.724 | 0.440 |
+| causal | 0.165 | 0.555 | **0.873** | 0.344 |
+
+with causal attention, the model's output at position i matches the exported
+target at i-1 on 87% of positions: it looks like it computes the trend between
+the previous token and the current one, not between the current and the next
+one as the case file at InterpBench 220791e does. so the weights were most
+likely trained against a different version of the case 13 program. not fixed
+and not tested further (no combined causal + shift + permutation check); 13
+stays excluded from every conclusion below.
 
 ### what this does to the study
 
@@ -207,8 +220,7 @@ resample for tracr), node level for the ablation ranking, case 13 unresolved.
   checked against first-order patch effects in `tests/test_circuits.py`).
 - **tracr cases beyond 3, 4, 13, 21, 2, 97**: not loaded. attention-only cases
   and non-standard positional embeddings still raise `NotImplementedError`.
-- **case 13 diagnosis**: `scripts/check_case.py` written, Ada job not yet run
-  (submit limit).
+- **case 13 fix**: diagnosed (job 118569, see above), not fixed.
 - **llm agent baseline**: not run; needs the notebook helpers and a fixed local model.
 - **nnsight**: not used (see README). no remote or mps runs; nothing here was heavy.
 - **human study**: not run; needs irb approval first (docs/study.md).
