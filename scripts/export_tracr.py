@@ -1,0 +1,162 @@
+"""export the vocabularies and datasets of tracr-style InterpBench cases.
+
+runs in its own env with tracr (jax, dm-haiku), not in the main env:
+  python scripts/export_tracr.py --ib PATH_TO_InterpBench_CHECKOUT --cases 3,4,13 --n 200
+
+for each case it imports the case's RASP program from the InterpBench code
+(github.com/FlyingPumba/InterpBench), compiles it with tracr exactly as
+TracrBenchmarkCase.get_tracr_output does (same vocab, max_seq_len - 1, BOS/PAD,
+causal flag), and writes data/tracr/case_<id>.json with
+  input_encoding  token -> id of the compiled model (the LL model uses the same ids)
+  output_labels   label of each output logit (categorical cases), else null
+  clean, corrupt  n full-length inputs each (seeds 42 and 43, sampled like
+                  TracrBenchmarkCase.sample_data) and the compiled tracr model's
+                  outputs as targets (InterpBench trains against these)
+the full InterpBench package needs transformer_lens, iit, acdc and more; only the
+case files are needed here, so their base class is replaced with a small stub
+that has the same defaults (max_seq_len 10, causal True).
+"""
+
+from __future__ import annotations
+
+import argparse
+import importlib
+import itertools
+import json
+import random
+import subprocess
+import sys
+import types
+from pathlib import Path
+
+import numpy as np
+
+BOS, PAD = "BOS", "PAD"
+
+
+class _StubCase:
+    """same defaults as circuits_benchmark TracrBenchmarkCase / BenchmarkCase."""
+
+    def get_max_seq_len(self) -> int:
+        return 10
+
+    def get_min_seq_len(self) -> int:
+        return 4
+
+    def supports_causal_masking(self) -> bool:
+        return True
+
+    def is_trivial(self) -> bool:
+        return False
+
+
+def _install_stub() -> None:
+    m = types.ModuleType("circuits_benchmark.benchmark.tracr_benchmark_case")
+    m.TracrBenchmarkCase = _StubCase
+    sys.modules[m.__name__] = m
+
+
+def _git_head(path: Path) -> str | None:
+    try:
+        return subprocess.run(["git", "-C", str(path), "rev-parse", "HEAD"], capture_output=True,
+                              text=True, check=True).stdout.strip()
+    except Exception:
+        return None
+
+
+def _key(v) -> str:
+    return str(v)
+
+
+def export_case(case_id: str, n: int) -> dict:
+    from tracr.compiler import compiling
+    from tracr.rasp.rasp import RASPExpr
+
+    mod = importlib.import_module(f"circuits_benchmark.benchmark.cases.case_{case_id}")
+    case = getattr(mod, f"Case{case_id}")()
+    RASPExpr._ids = itertools.count(1)  # as in get_tracr_output, for reproducible labels
+    program = case.get_program()
+    vocab = case.get_vocab()
+    max_len = case.get_max_seq_len()
+    out = compiling.compile_rasp_to_model(
+        program, vocab=vocab, max_seq_len=max_len - 1,
+        compiler_bos=BOS, compiler_pad=PAD, causal=case.supports_causal_masking(),
+    )
+    model = out.assembled_model
+    enc = model.input_encoder.encoding_map
+    input_encoding = {_key(k): int(v) for k, v in enc.items()}
+    if len(input_encoding) != len(enc):
+        raise ValueError(f"case {case_id}: input tokens collide as strings")
+    categorical = hasattr(model.output_encoder, "encoding_map")
+    if categorical:
+        oenc = model.output_encoder.encoding_map
+        labels = [None] * len(oenc)
+        for k, v in oenc.items():
+            labels[v] = _key(k)
+        if len(set(labels)) != len(labels):
+            raise ValueError(f"case {case_id}: output labels collide as strings")
+    else:
+        oenc, labels = None, None
+
+    vals = sorted(list(vocab))
+
+    def dataset(seed: int) -> dict:
+        random.seed(seed)
+        np.random.seed(seed)
+        inputs, targets, rasp_agree = [], [], []
+        for _ in range(n):
+            sample = np.random.choice(vals, size=max_len - 1).tolist()
+            dec = model.apply([BOS] + sample).decoded  # position 0 is BOS
+            ref = program(sample)
+            inputs.append([enc[BOS]] + [enc[x] for x in sample])
+            if categorical:
+                # interpbench sets the bos target to class 0; it is not scored here
+                targets.append([0] + [int(oenc[d]) if d in oenc else -1 for d in dec[1:]])
+                rasp_agree.append(all(a == b for a, b in zip(dec[1:], ref) if b is not None))
+            else:
+                targets.append([0.0] + [float(d) for d in dec[1:]])
+                rasp_agree.append(all(abs(float(a) - float(b)) < 1e-3 for a, b in zip(dec[1:], ref) if b is not None))
+        return {"seed": seed, "inputs": inputs, "targets": targets,
+                "tracr_matches_rasp": float(np.mean(rasp_agree))}
+
+    return {
+        "case": case_id,
+        "task_description": case.get_task_description(),
+        "max_seq_len": max_len,
+        "causal": bool(case.supports_causal_masking()),
+        "bos": BOS,
+        "pad": PAD,
+        "vocab": [_key(v) for v in vals],
+        "input_encoding": input_encoding,
+        "categorical": categorical,
+        "output_labels": labels,
+        "clean": dataset(42),
+        "corrupt": dataset(43),
+    }
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--ib", required=True, help="path to a checkout of github.com/FlyingPumba/InterpBench")
+    ap.add_argument("--cases", required=True)
+    ap.add_argument("--n", type=int, default=200)
+    ap.add_argument("--out", default="data/tracr")
+    a = ap.parse_args()
+    ib = Path(a.ib).resolve()
+    sys.path.insert(0, str(ib))
+    _install_stub()
+    import tracr
+
+    commits = {"interpbench": _git_head(ib), "tracr": _git_head(Path(tracr.__file__).resolve().parents[1])}
+    Path(a.out).mkdir(parents=True, exist_ok=True)
+    for c in a.cases.split(","):
+        ex = export_case(c, a.n)
+        ex["commits"] = commits
+        p = Path(a.out) / f"case_{c}.json"
+        p.write_text(json.dumps(ex))
+        print(c, ex["task_description"], "| categorical", ex["categorical"], "| vocab", len(ex["input_encoding"]),
+              "| out", len(ex["output_labels"] or [1]), "| tracr==rasp", ex["clean"]["tracr_matches_rasp"], "->", p)
+
+
+if __name__ == "__main__":
+    main()
