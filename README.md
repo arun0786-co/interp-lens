@@ -58,7 +58,9 @@ new engine.
 
 the pilot in docs/results.md already puts pressure on (1): on the InterpBench
 ioi model, ranking single components by zero-ablation effect recovers the 4
-ground-truth nodes exactly. see docs/plan.md for what that means for the study.
+ground-truth nodes exactly. the same holds on 6 tracr InterpBench cases when the
+circuit size is known (pilot, docs/results.md), so the study's main task is now
+naming what each node does. see docs/plan.md and docs/study.md.
 
 ## what is here
 
@@ -77,7 +79,12 @@ ground-truth nodes exactly. see docs/plan.md for what that means for the study.
 - `src/interp_lens/log.py` append-only jsonl log of every query, per session (for the study).
 - `src/interp_lens/views.py` view registry. the `vlm-evidence` view is a hook for
   the lookmap repo (idea 6); it reports "not installed" until lookmap provides `ui_backend()`.
-- `scripts/pilot_ioi.py` the pilot.
+- `src/interp_lens/circuits.py` single-node ablation ranking, edge attribution
+  patching (eap, with gradients) and scoring against InterpBench ground truth.
+- `scripts/pilot_ioi.py` the pilot. `scripts/export_tracr.py` (own tracr env)
+  exports tracr case vocabularies and datasets; `scripts/rank_cases.py` ranks and
+  scores cases; `scripts/check_case.py` diagnoses a case with low accuracy.
+- `jobs/` cpu slurm jobs for the Ada cluster, submitted with `ada-connect submit --push`.
 - `docs/plan.md`, `docs/study.md`, `docs/results.md`.
 
 nnsight is not used. the models here are small enough that a short forward

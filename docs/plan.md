@@ -46,6 +46,14 @@ a hidden k (people are not told how many nodes the circuit has). the next step i
 to run the same ranking on 4-6 more InterpBench cases. if it is near-perfect on
 all of them, switch the study task to role naming (see study.md, "fallback task").
 
+update 2026-12-06 (pilot, Ada cpu, docs/results.md "tracr cases"): ran on tracr
+cases 3, 4, 13, 21, 2, 97 and ioi. with k known, single-node ranking reaches
+node f1 1.0 on every case. with k hidden, the best simple cut stays below 1.0
+only on 2 (0.75) and 97 (0.91). EAP is worse than the ranking at node level and
+reaches edge f1 0.00-0.88. so the main study task is now role naming, with
+hidden-k finding on 2 and 97 as a secondary task. case 13 is excluded until its
+loaded model matches its targets.
+
 ## deliberately out of scope
 
 - "any model" support, hooks into arbitrary hf models, vlms in this repo.
