@@ -45,14 +45,19 @@ class Engine:
     def encode(self, prompt: str) -> list[int]:
         ids = self.tok.encode(prompt).ids
         if self.l.prepend_bos:
-            ids = [EOS] + ids
+            ids = [self.l.bos_id] + ids
         if self.l.fixed_len is not None:
             if len(ids) > self.l.fixed_len:
                 raise ValueError(f"prompt is {len(ids)} tokens, model needs <= {self.l.fixed_len}")
-            ids = [EOS] * (self.l.fixed_len - len(ids)) + ids
+            ids = [self.l.bos_id] * (self.l.fixed_len - len(ids)) + ids
         return ids
 
     def token_id(self, s: str) -> int:
+        """id of an answer token in the output vocabulary."""
+        if self.l.out_vocab is not None:
+            if s.strip() not in self.l.out_vocab:
+                raise ValueError(f"{s!r} is not an output label; labels: {self.l.out_vocab}")
+            return self.l.out_vocab.index(s.strip())
         ids = self.tok.encode(s).ids
         if not ids:
             raise ValueError(f"empty token for {s!r}")
@@ -89,7 +94,10 @@ class Engine:
 
     def _top(self, last: torch.Tensor, k: int = 5) -> list[dict]:
         p = last.softmax(-1)
+        k = min(k, last.shape[-1])
         v, i = p.topk(k)
+        if self.l.out_vocab is not None:
+            return [{"token": self.l.out_vocab[int(t)], "prob": float(x)} for x, t in zip(v, i)]
         return [{"token": self.tok.decode([int(t)]), "prob": float(x)} for x, t in zip(v, i)]
 
     # queries
