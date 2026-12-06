@@ -12,6 +12,8 @@ per case:
     k is known), f1 at the largest gap (hidden k), auroc
   - study_eligible: neither zero nor resample ablation reaches node f1 1.0 at known k
     (the selection rule in docs/study.md)
+  - study_eligible_hidden_k: no combination of {zero, resample} x {gap, log gap} cut
+    reaches node f1 1.0 (the hidden-k variant)
 metric: tracr categorical = mean log-prob of the target class, numerical = minus mse,
 over non-bos positions; ioi = logit(IO) - logit(S) at the last position.
 """
@@ -63,6 +65,10 @@ def score_case(model, clean, corrupt, metric, gt_nodes, gt_edges) -> dict:
     best = max(out["zero_nodes"]["known_k"]["f1"], out["resample_nodes"]["known_k"]["f1"])
     out["single_node_best_known_k_f1"] = best
     out["study_eligible"] = best < 1.0
+    # hidden-k variant: the cut is not given, so take the best of both gap rules on both ablations
+    hid = max(out[f"{t}_nodes"][g]["f1"] for t in ("zero", "resample") for g in ("hidden_k_gap", "hidden_k_loggap"))
+    out["single_node_best_hidden_k_f1"] = hid
+    out["study_eligible_hidden_k"] = hid < 1.0
     return out
 
 
@@ -119,7 +125,7 @@ def summary_line(r: dict) -> str:
             f"res {g('resample_nodes'):.2f}/{g('resample_nodes', 'hidden_k_gap'):.2f} "
             f"eapN {g('eap_nodes'):.2f}/{g('eap_nodes', 'hidden_k_gap'):.2f} "
             f"| edges k={r['eap_edges']['k']} eapE {g('eap_edges'):.2f}/{g('eap_edges', 'hidden_k_gap'):.2f} "
-            f"auroc {r['eap_edges']['auroc']:.2f} | eligible {r['study_eligible']}")
+            f"auroc {r['eap_edges']['auroc']:.2f} | eligible {r['study_eligible']} hidden-k {r['study_eligible_hidden_k']}")
 
 
 def main() -> None:
