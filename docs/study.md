@@ -30,6 +30,9 @@ baselines (no participants; same tasks, same answer format):
 - **EAP** (Syed et al. 2023, https://arxiv.org/abs/2310.10348) and **ACDC**
   (Conmy et al. 2023, https://arxiv.org/abs/2304.14997), with their default
   thresholds and with the best threshold in hindsight (reported separately).
+  EAP is implemented (`src/interp_lens/circuits.py`); pilot edge f1 at the true k
+  is 0.00-0.88 on the 7 cases checked, below single-node ranking at node level.
+  ACDC is not run yet.
 - **single-node ablation ranking**: sort components by |mean metric change| and
   cut at the largest gap. this is what the macro view shows, so it is the floor
   a participant should beat.
@@ -38,15 +41,55 @@ baselines (no participants; same tasks, same answer format):
 
 ## tasks
 
-4 InterpBench models (Gupta et al. 2024, https://arxiv.org/abs/2407.14494),
-for example the ioi model plus 3 tracr-derived cases. the tracr cases are not
-wired into the tool yet (they use their own vocabularies), see results.md.
+4 InterpBench models (Gupta et al. 2024, https://arxiv.org/abs/2407.14494).
 selection rule, fixed before the pilot: cases where single-node ablation ranking
-does **not** reach node f1 = 1.0 (the ioi case fails this rule, see results.md).
-participants are not told how many nodes the circuit has.
+does **not** reach node f1 = 1.0.
+
+status of the rule (pilot numbers, docs/results.md, "tracr cases"): checked on
+ioi and tracr cases 3, 4, 13, 21, 2, 97. with k known, **no case qualifies**:
+zero or resample ranking reaches f1 1.0 on all of them. case 13 is excluded
+anyway until its loaded model matches its targets (13% accuracy now).
 
 each task gives: the model, 3 example prompts with the target behaviour, and a
 metric. the answer is a set of nodes (heads and mlps), optionally edges.
+
+### hidden-k variant
+
+participants are not told how many nodes the circuit has, and must decide where
+the circuit ends. the matching automated floor is a cut of the single-node
+ranking without k: the best of {zero, resample} ablation x {largest gap,
+largest gap in log |score|} (`rank_cases.py`, `study_eligible_hidden_k`; using
+the best of four cuts makes the floor generous on purpose). a case qualifies
+for the hidden-k variant if that floor stays below f1 1.0.
+
+pilot result: only cases 2 (reverse, floor 0.75) and 97 (scale by max, floor
+0.91) qualify. that is 2 of the 4 tasks needed, and the margin on 97 is one node.
+so hidden-k node finding is kept as a **secondary** task on 2 and 97, not as the
+main outcome. ioi stays the warm-up (it is solved by the ranking).
+
+### main task: role naming (fallback, now in use)
+
+because node finding is moot with k known and nearly moot without it, the main
+task switches to the fallback written into this plan before any data:
+
+- participants get the circuit nodes (ground truth from `edges.pkl`, q/k/v
+  promoted to heads) and the tool, and write one short role per node, e.g.
+  "copies the next token to this position" or "compares a token with its
+  neighbour".
+- ground truth roles come from the tracr cases themselves: InterpBench trains
+  each node to implement one RASP operation of the case's program
+  (`circuits_benchmark/benchmark/cases/case_<id>.py`), so each node has a
+  written-down role. for ioi, the roles of the InterpBench high-level model.
+- scoring: two raters, blind to condition, mark each role 0 (wrong), 1 (partly:
+  right kind of operation, wrong operand or position) or 2 (right), against a
+  rubric written from the RASP program before the pilot. agreement reported as
+  weighted kappa; disagreements settled by discussion, logged.
+- primary measures for this task: time to submit (same 25 min cap) and mean role
+  score per node. node f1 is not a measure here (nodes are given).
+- candidate cases: 2, 97, 21 and 4 (more than 2 nodes, a mix of attention and
+  mlp roles, clean accuracy >= 0.999). 3 has only 2 nodes; 13 is excluded.
+- automated methods (ablation ranking, EAP, ACDC) do not produce roles, so the
+  baselines for this task are the llm agent only.
 
 ## counterbalancing
 
@@ -109,15 +152,15 @@ if both conditions sit above 0.9, tasks are too easy; pick harder cases.
 - if the automated baselines (or the single-node ranking) reach higher f1 than
   people within seconds on the selected tasks, and people mostly reproduce the
   macro-view ranking, drop "finding" as the outcome and switch to the fallback task.
+  status (pilot, 2026-12-06): triggered for node finding with known k on all 7
+  cases checked; the study now uses role naming as the main task (see tasks).
 - drop the study if the pilot suggests a ui vs notebook time difference below
   about 20% with no f1 gain at n=16.
 
 ## fallback task (if finding is moot)
 
-give the circuit nodes and ask participants to say what each one does (e.g.
-"duplicate-token detection", "copies the non-repeated name"), scored against
-the InterpBench high-level model's node roles. this measures interpretation,
-which automated discovery does not produce.
+now the main task; see "main task: role naming" under tasks. it measures
+interpretation, which automated discovery does not produce.
 
 ## participants and ethics
 
