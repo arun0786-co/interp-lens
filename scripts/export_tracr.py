@@ -82,7 +82,7 @@ def export_case(case_id: str, n: int) -> dict:
         program, vocab=vocab, max_seq_len=max_len - 1,
         compiler_bos=BOS, compiler_pad=PAD, causal=case.supports_causal_masking(),
     )
-    model = out.assembled_model
+    model = out.model  # TracrOutput(model, graph, craft_model) in the FlyingPumba fork
     enc = model.input_encoder.encoding_map
     input_encoding = {_key(k): int(v) for k, v in enc.items()}
     if len(input_encoding) != len(enc):
