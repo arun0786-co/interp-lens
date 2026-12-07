@@ -1,12 +1,15 @@
 #!/bin/bash
 # cluster job (cpu only): set up a small tracr env and export the tracr case vocabularies and datasets.
 #   ada-connect submit --push jobs/export_tracr.sh 3,4,13,21,2,97 200   (from the repo dir)
+#   ada-connect submit --push jobs/export_tracr.sh 13 200 8c785c4       (case code from another InterpBench commit)
 # writes data/tracr/case_<id>.json in the remote project; nothing here is committed.
-# InterpBench and tracr are pinned to the commits read for scripts/export_tracr.py.
+# InterpBench and tracr are pinned to the commits read for scripts/export_tracr.py. an optional
+# third argument exports with the case code of another InterpBench commit (a git worktree under
+# data/ext/InterpBench_<commit>); an older export of the same case is renamed, not deleted.
 #SBATCH --job-name=il_export
 #SBATCH -c 4
 #SBATCH --mem=8G
-#SBATCH --time=00:45:00
+#SBATCH --time=03:00:00
 #SBATCH -o logs/%x_%j.out
 #SBATCH -e logs/%x_%j.out
 
@@ -14,6 +17,7 @@ set -euo pipefail
 CASES="${1:-3,4,13,21,2,97}"
 N="${2:-200}"
 IB_COMMIT=220791e4a9cd29957ed5edfa445e7c09152d7298
+CASE_COMMIT="${3:-}"
 TRACR_COMMIT=98f4910e3966805c83d80eb087c7a4e3328171c6
 UV=/home2/arun0786/.local/bin/uv
 ENV=data/envs/tracr
@@ -37,6 +41,12 @@ if [ ! -x "$ENV/bin/python" ]; then
 fi
 "$ENV/bin/python" -c "import jax, haiku, tracr; print('jax', jax.__version__, 'haiku', haiku.__version__)"
 
+IB=data/ext/InterpBench
+if [ -n "$CASE_COMMIT" ]; then
+    IB=data/ext/InterpBench_$CASE_COMMIT
+    [ -d "$IB" ] || git -C data/ext/InterpBench worktree add -q --detach "../InterpBench_$CASE_COMMIT" "$CASE_COMMIT"
+    git -C "$IB" log -1 --format="case code from %H %ad %s"
+fi
 t0=$(date +%s)
-"$ENV/bin/python" scripts/export_tracr.py --ib data/ext/InterpBench --cases "$CASES" --n "$N"
+"$ENV/bin/python" scripts/export_tracr.py --ib "$IB" --cases "$CASES" --n "$N"
 echo "export wall $(( $(date +%s) - t0 )) s, done $(date)"

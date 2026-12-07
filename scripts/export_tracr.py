@@ -26,6 +26,7 @@ import json
 import random
 import subprocess
 import sys
+import time
 import types
 from pathlib import Path
 
@@ -51,9 +52,12 @@ class _StubCase:
 
 
 def _install_stub() -> None:
-    m = types.ModuleType("circuits_benchmark.benchmark.tracr_benchmark_case")
-    m.TracrBenchmarkCase = _StubCase
-    sys.modules[m.__name__] = m
+    # newer case files subclass TracrBenchmarkCase; june 2024 ones (e.g. 8c785c4) subclass
+    # BenchmarkCase, whose module imports torch. both had the same defaults.
+    for mod, cls in (("tracr_benchmark_case", "TracrBenchmarkCase"), ("benchmark_case", "BenchmarkCase")):
+        m = types.ModuleType(f"circuits_benchmark.benchmark.{mod}")
+        setattr(m, cls, _StubCase)
+        sys.modules[m.__name__] = m
 
 
 def _git_head(path: Path) -> str | None:
@@ -148,14 +152,30 @@ def main() -> None:
     import tracr
 
     commits = {"interpbench": _git_head(ib), "tracr": _git_head(Path(tracr.__file__).resolve().parents[1])}
+    print("commits", commits, flush=True)
     Path(a.out).mkdir(parents=True, exist_ok=True)
-    for c in a.cases.split(","):
-        ex = export_case(c, a.n)
+    failed = []
+    for c in [c for c in a.cases.split(",") if c]:
+        t0 = time.perf_counter()
+        try:
+            ex = export_case(c, a.n)
+        except Exception as e:  # keep going; one case's program may not compile
+            failed.append(c)
+            print(c, "FAILED", f"{type(e).__name__}: {str(e)[:300]}", flush=True)
+            continue
         ex["commits"] = commits
         p = Path(a.out) / f"case_{c}.json"
+        if p.exists():
+            prev = json.loads(p.read_text()).get("commits", {}).get("interpbench")
+            if prev and prev != commits["interpbench"]:
+                keep = p.with_name(f"case_{c}.ib-{prev[:7]}.json")
+                p.rename(keep)
+                print(c, "kept the export from another interpbench commit as", keep)
         p.write_text(json.dumps(ex))
         print(c, ex["task_description"], "| categorical", ex["categorical"], "| vocab", len(ex["input_encoding"]),
-              "| out", len(ex["output_labels"] or [1]), "| tracr==rasp", ex["clean"]["tracr_matches_rasp"], "->", p)
+              "| out", len(ex["output_labels"] or [1]), "| tracr==rasp", ex["clean"]["tracr_matches_rasp"],
+              f"| {time.perf_counter() - t0:.1f} s ->", p, flush=True)
+    print("failed:", ",".join(failed) or "none")
 
 
 if __name__ == "__main__":
