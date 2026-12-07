@@ -1,0 +1,3 @@
+item_id,case,node,role_text,score,rule,note
+example-1,2,a3.0,"at each position looks at the mirrored position and copies that letter",2,,
+example-2,2,m1,"computes the position to copy from (n-i-1)",1,3,merges m1 and m2
