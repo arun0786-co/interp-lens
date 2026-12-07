@@ -72,6 +72,67 @@ def _key(v) -> str:
     return str(v)
 
 
+def _labels(spaces) -> list[str]:
+    """rasp labels whose basis directions are in these spaces (as InterpBench's tracr_circuits_builder)."""
+    out = set()
+    for sp in spaces:
+        for b in sp.basis:
+            if (b.name == "one" and b.value is None) or (b.name == "tokens" and b.value == BOS):
+                continue
+            out.add(b.name)
+    return sorted(out)
+
+
+def node_roles(graph, craft_model) -> dict:
+    """which rasp operation each compiled head and mlp implements.
+
+    walks craft_model.blocks with the same layer rule as InterpBench's build_tracr_circuits
+    (a new layer at every attention block, and at an mlp that follows an mlp). InterpBench maps
+    each tracr head / mlp to the same position in the siit model, so "a1.2" here is the node
+    "a1.2" in edges.pkl. rasp: every graph node with its expression type, children and, for a
+    selector, the comparison; map and sequence-map functions are lambdas, read them in the case file.
+    """
+    from tracr.compiler import nodes as tn
+    from tracr.craft.transformers import MLP, AttentionHead, MultiAttentionHead
+    from tracr.rasp import rasp
+
+    ras = {}
+    for label, d in graph.nodes(data=True):
+        e = d[tn.EXPR]
+        r = {"type": type(e).__name__, "children": [c.label for c in e.children]}
+        if isinstance(e, rasp.Select):
+            pr = e.predicate
+            r["predicate"] = getattr(pr, "name", None) or getattr(pr, "__name__", str(pr))
+        try:
+            r["encoding"] = rasp.get_encoding(e).name
+        except Exception:
+            pass
+        if isinstance(e, rasp.Aggregate):
+            r["default"] = str(e.default)
+        if isinstance(e, rasp.Map) and hasattr(e, "f"):
+            r["f"] = getattr(e.f, "__name__", "")
+        if tn.VALUE_SET in d:
+            vs = sorted(map(str, d[tn.VALUE_SET]))
+            r["value_set"] = vs[:20] + (["..."] if len(vs) > 20 else [])
+        ras[label] = r
+    ll, layer, last = {}, -1, "mlp"
+    for block in craft_model.blocks:
+        if isinstance(block, (MultiAttentionHead, AttentionHead)):
+            layer += 1
+            last = "attn"
+            heads = block.sub_blocks if isinstance(block, MultiAttentionHead) else [block]
+            for i, h in enumerate(heads):
+                ll[f"a{layer}.{i}"] = {"writes": _labels([h.w_ov.output_space]),
+                                       "query": _labels([h.w_qk.left_space]), "key": _labels([h.w_qk.right_space]),
+                                       "value": _labels([h.w_ov.input_space])}
+        elif isinstance(block, MLP):
+            if last == "mlp":
+                layer += 1
+            last = "mlp"
+            ll[f"m{layer}"] = {"writes": _labels([block.snd.output_space]), "reads": _labels([block.fst.input_space])}
+    return {"rasp": ras, "ll": ll}
+
+
 def export_case(case_id: str, n: int) -> dict:
     from tracr.compiler import compiling
     from tracr.rasp.rasp import RASPExpr
@@ -103,6 +164,10 @@ def export_case(case_id: str, n: int) -> dict:
         oenc, labels = None, None
 
     vals = sorted(list(vocab))
+    try:
+        nodes = node_roles(out.graph, out.craft_model)
+    except Exception as e:  # the export itself does not depend on this
+        nodes = {"rasp": None, "ll": {"error": f"{type(e).__name__}: {e}"}}
 
     def dataset(seed: int) -> dict:
         random.seed(seed)
@@ -134,6 +199,8 @@ def export_case(case_id: str, n: int) -> dict:
         "input_encoding": input_encoding,
         "categorical": categorical,
         "output_labels": labels,
+        "rasp_nodes": nodes["rasp"],
+        "node_roles": nodes["ll"],
         "clean": dataset(42),
         "corrupt": dataset(43),
     }
