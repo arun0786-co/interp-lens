@@ -1,7 +1,8 @@
 # results
 
 all numbers here are **pilot** numbers. 2026-12-05 sections: one machine (apple
-silicon, cpu only, torch 2.15.0). the tracr section: Ada cluster, cpu only, 2026-12-06.
+silicon, cpu only, torch 2.15.0). the tracr sections: Ada cluster, cpu only, 2026-12-06
+and 2026-12-07.
 
 ## tests
 
@@ -125,6 +126,13 @@ ada-connect submit --push jobs/rank_cases.sh --cases 3,4,13,21,2,97 --ioi --n 20
                                                                          # job 118497, script wall 166.6 s (sacct 00:02:59)
 ```
 
+rerun 2026-12-07 after the case 13 fix (below), same command and arguments:
+job 118952, script wall 107.7 s (sacct 00:01:54). the json now has the hidden-k
+fields (`single_node_best_hidden_k_f1`, `study_eligible_hidden_k`). every number
+for 3, 4, 21, 2, 97 and ioi is the same as in job 118497 (only timings differ);
+the hidden-k values match the ones computed by hand from the old json. the
+table below is from job 118952.
+
 `jobs/export_tracr.sh` builds a separate tracr env (jax cpu, dm-haiku, the
 FlyingPumba tracr fork at 98f4910, InterpBench at 220791e), compiles each
 case's RASP program the way `TracrBenchmarkCase.get_tracr_output` does, and
@@ -146,7 +154,7 @@ from the 100-prompt pilot above.
 |---|---|---|---|---|---|---|---|---|---|---|---|
 | 3 frac of x | 2x4 | 1.000 | 2 | 1.00 / 1.00 | 1.00 / 1.00 | 0.80 / 1.00 | 1.00 | 4 | 0.75 | 0.99 | 0.80 |
 | 4 open minus close | 2x4 | 1.000 | 4 | 1.00 / 1.00 | 0.67 / 0.67 | 0.67 / 1.00 | 1.00 | 8 | 0.88 | 0.96 | 1.00 |
-| 13 trend | 2x4 | **0.132** | 4 | 1.00 / 1.00 | 0.67 / 0.67 | 1.00 / 1.00 | 1.00 | 6 | 0.83 | 0.99 | 1.00 |
+| 13 trend (case code at 8c785c4) | 2x4 | 1.000 | 4 | 1.00 / 1.00 | 1.00 / 0.67 | 1.00 / 1.00 | 1.00 | 6 | 0.83 | 0.99 | 1.00 |
 | 21 unique tokens | 4x4 | 0.999 | 4 | 1.00 / 1.00 | 0.40 / 0.40 | 0.35 / 1.00 | 0.25 | 6 | 0.00 | 0.67 | 0.36 |
 | 2 reverse | 4x4 | 1.000 | 5 | 1.00 / 0.80 | 0.33 / 0.33 | 0.75 / 0.33 | 0.40 | 9 | 0.56 | 0.93 | 0.80 |
 | 97 scale by max | 3x4 | 1.000 | 6 | 0.83 / 1.00 | 0.29 / 0.29 | 0.91 / 0.91 | 0.83 | 11 | 0.64 | 0.88 | 0.91 |
@@ -158,44 +166,58 @@ full rankings, scores and ground-truth ranks are in `results/rank_cases.json`.
 per-case time on 4 cores: ablation 0.1-1.7 s and eap 0.03-0.4 s for the tracr
 cases; ioi 64 s and 4 s (200 prompts of 24 tokens).
 
-### case 13 is not usable yet
+### case 13: fixed (weights match the june 2024 program)
 
-the loaded case 13 model gets 13% of positions right against the exported
-targets (chance is about 33%; corrupt set 12%). its clean metric is -76.8, so
-the ablation numbers for 13 measure damage to a model that already fails. the
-other five tracr cases are at 0.999-1.000, so the loader and vocab path work in
-general. in `meta.json`, case 13 is the only one of the six trained for 500
-epochs (the others 1000-2000), but case 4 has the same `strict_` style meta
-and works, so that alone does not explain it. possible causes: a different
-label order or vocab at training time, or an undertrained model.
+before (job 118497): the loaded case 13 model got 13.2% of positions right
+against targets exported at InterpBench 220791e (clean metric -76.8). job 118569
+(`scripts/check_case.py`) showed that with causal attention its output at i
+matched the target at i-1 on 87% of positions, so the program looked wrong.
 
-diagnosis, `ada-connect submit jobs/check_case.sh --case 13` (Ada job 118569,
-cpu, a few seconds; it waited about 25 min for a submit slot because other jobs
-filled QOSMaxSubmitJobPerUserLimit):
+cause: the case file changed after the weights were made.
+- `cybershiptrooper/InterpBench` on hugging face: `13/ll_model.pth` was last
+  changed on 2024-06-12 (commit e2134f4e), meta.json too.
+- InterpBench git: `bceb41a` "Fix Case 13" (2024-09-09) replaced the program.
+  before: `prev = shift_by(1)`, `next = shift_by(-1)`,
+  `a = trend(prev, token)`, `b = SequenceMap(token, next)` (with "increasing"
+  when next < token), output `a if b == "constant" else b`. after: one
+  `shift_by(-1)` and one compare. the ground truth in `13/edges.pkl` (two layer-0
+  heads into m0, m0 into m1) has the shape of the old program, not the new one.
+- checked the same way for all 84 tracr cases (hf date of `ll_model.pth` vs the
+  last InterpBench commit touching `case_<id>.py`): 10 case files changed after
+  their weights, but 13 is the only one whose program changed; the others were
+  an `is_trivial` flag (11, 20, 26, 29, 33, 35, 36, 37, 2024-09-09) or a
+  description (39).
 
-| attention | acc | best label permutation | pred[i] = target[i-1] | pred[i] = target[i+1] |
-|---|---|---|---|---|
-| bidirectional (as the case says) | 0.132 | 0.779 (swap increasing/decreasing) | 0.724 | 0.440 |
-| causal | 0.165 | 0.555 | **0.873** | 0.344 |
+fix: export case 13 with the case code of InterpBench `8c785c4` (2024-06-12, the
+last commit before the upload), same tracr fork. that commit's case file
+subclasses `BenchmarkCase` (imports torch), so the export stubs that class too.
 
-with causal attention, the model's output at position i matches the exported
-target at i-1 on 87% of positions: it looks like it computes the trend between
-the previous token and the current one, not between the current and the next
-one as the case file at InterpBench 220791e does. so the weights were most
-likely trained against a different version of the case 13 program. not fixed
-and not tested further (no combined causal + shift + permutation check); 13
-stays excluded from every conclusion below.
+```
+ada-connect submit --push -c 4 jobs/export_tracr.sh 13 200 8c785c4   # job 118950, 15 s; rerun with node roles as 118961, 16 s
+```
+
+result: tracr == RASP on 1.0 of inputs; loaded model accuracy 1.000 clean and
+1.000 corrupt (was 0.132 / 0.119); clean metric -8e-7 (was -76.8). the
+exported node map puts shift_by(1) at a0.0, shift_by(-1) at a0.1, both
+compares at m0 and the final combine at m1, which is exactly `edges.pkl`. the
+old export is kept on Ada as `data/tracr/case_13.ib-220791e.json`.
+
+with 13 fixed, its numbers (row above) are like the other small cases: known-k
+f1 1.0 for both ablations, hidden-k log-gap 1.0. 13 does not qualify under
+either rule.
 
 ### what this does to the study
 
 - **known k (the pre-registered selection rule): no case qualifies.** on all 7
-  cases (6 tracr incl. 13, plus ioi), zero or resample ablation reaches node f1
-  1.0 at the true k. each one alone misses once: zero gets 0.83 on 97 (a0.0 at
+  cases (6 tracr incl. 13, plus ioi; 13 rechecked after the fix), zero or
+  resample ablation reaches node f1 1.0 at the true k. each one alone misses once: zero gets 0.83 on 97 (a0.0 at
   rank 8), resample gets 0.80 on 2 (m1 at rank 6). a person with the macro view
   who is told k needs only to read the sorted list, as on ioi.
 - **hidden k is harder, but a simple cut gets most of the way.** the plain gap
   cut usually keeps only the 1-2 largest nodes (f1 0.29-0.67 on 6 of 7 cases).
   the log-gap cut on resample ablation gives f1 1.0 on 3, 4, 13, 21 and ioi.
+  (job 118952: `single_node_best_hidden_k_f1` 1.0 on 3, 4, 13, 21, ioi; 0.75 on 2;
+  0.91 on 97.)
   the best of the four cuts stays below 1.0 only on case 2 (0.75) and case 97
   (0.91). so under hidden k, 2 and 97 qualify; 4 are needed.
 - **EAP is worse than single-node ablation here, not better.** eap node f1 at
@@ -212,15 +234,96 @@ stays excluded from every conclusion below.
   main task, with hidden-k node finding on 2 and 97 as a secondary task.
 
 caveats: one seed, 200 inputs, one corrupt distribution per case (uniform
-resample for tracr), node level for the ablation ranking, case 13 unresolved.
+resample for tracr), node level for the ablation ranking. these 7 cases were
+picked by hand; the next section runs all the others.
+
+## all other tracr cases (76 more, 2026-12-07, **pilot**)
+
+run on Ada, cpu only (gnode002, 4 cores), same scripts and settings as above
+(n=200, seeds 42/43, InterpBench 220791e, tracr fork 98f4910):
+
+```
+ada-connect submit -c 4 jobs/export_tracr.sh 3,4,21,2,97,<78 more ids> 200   # job 118963, wall 1797 s (sacct 00:29:58)
+ada-connect submit --push -c 4 jobs/rank_cases.sh --cases <76 ids> --n 200 --out results/rank_cases_more.json
+                                                                             # job 119015, script wall 316.6 s (sacct 00:05:22)
+.venv/bin/python scripts/summarize_ranks.py results/rank_cases_more.json      # full table, one row per case
+```
+
+the 78 ids are every numbered folder in the hugging face repo except
+3, 4, 13, 21, 2, 97 (84 tracr cases in all, plus ioi and ioi_next_token).
+export: 81 of 83 compiled (3, 4, 21, 2, 97 re-exported with the node map; their
+inputs and targets are unchanged because the seeds are fixed). 124 and 129
+failed: their case files import InterpBench's torch transformer code and bring
+their own data sampler. tracr == RASP on 1.0 of inputs everywhere except 39
+(0.965); 39 also has its own sampler in InterpBench, which the export does not
+use, so its inputs differ from its training data.
+
+ranking: all 76 loaded with the existing loader and have clean accuracy 1.000.
+none is attention-only and none uses another positional embedding (the
+hugging face `benchmark_cases_metadata.csv` agrees: all 84 tracr cases have
+`attn_only` False, `positional_embedding_type` standard, no normalization).
+the `NotImplementedError` branches in `loaders.py` are never hit.
+
+circuit sizes: 52 cases have 1 node, 12 have 2, 4 have 3, 5 have 4, 2 have 5,
+one (113) has 10. on every 1- and 2-node case the better of zero and resample
+ablation gets known-k f1 1.0. zero ablation alone gets known-k f1 0.0 on 26 of
+the 52 one-node cases (some other node moves the metric more when zeroed);
+resample gets 1.0 on all 52. eap node f1 at known k is 1.0 on 44 of 76.
+
+cases with 3 or more nodes, or that qualify under either rule:
+
+| case | task | LxH | attn | k nodes | known-k f1 zero / res | hidden-k best f1 | eap node f1 (known k) | k edges | eap edge f1 (known k) | qualifies, known k | qualifies, hidden k |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| 15 | Returns each token multiplied by two and subtracted by | 3x4 | causal | 3 | 0.67 / 1.00 | 1.00 | 1.00 | 5 | 0.80 | no | no |
+| 25 | Normalizes token frequencies in a sequence to a range b | 2x4 | bidir | 4 | 0.75 / 0.75 | 0.86 | 0.50 | 7 | 0.43 | **yes** | yes |
+| 45 | Doubles the first half of the sequence | 3x4 | bidir | 4 | 0.75 / 1.00 | 0.86 | 0.75 | 8 | 0.75 | no | yes |
+| 56 | Sets every third element to zero. | 2x4 | causal | 2 | 0.50 / 1.00 | 0.67 | 1.00 | 4 | 0.75 | no | yes |
+| 58 | Mirrors the first half of the sequence to the second ha | 3x4 | bidir | 4 | 0.75 / 0.50 | 0.86 | 0.50 | 8 | 0.38 | **yes** | yes |
+| 67 | Multiply each element of the sequence by the length of | 2x4 | bidir | 3 | 0.67 / 1.00 | 0.80 | 1.00 | 6 | 0.50 | no | yes |
+| 71 | Divide each element by the length of the sequence | 2x4 | bidir | 3 | 0.67 / 1.00 | 0.80 | 0.67 | 6 | 0.50 | no | yes |
+| 82 | Halve the elements in the second half of the sequence. | 4x4 | bidir | 5 | 1.00 / 1.00 | 0.89 | 0.60 | 9 | 0.44 | no | yes |
+| 93 | Swaps the nth with the n+1th element if n%2==1. | 3x4 | bidir | 4 | 0.75 / 1.00 | 0.86 | 0.75 | 9 | 0.22 | no | yes |
+| 103 | Swap consecutive numbers in a list | 3x4 | bidir | 4 | 0.75 / 0.75 | 0.86 | 0.50 | 9 | 0.56 | **yes** | yes |
+| 111 | Returns the last element of the sequence and pads the r | 3x4 | bidir | 5 | 0.80 / 0.60 | 0.67 | 0.60 | 9 | 0.33 | **yes** | yes |
+| 113 | Inverts the sequence if it is sorted in ascending order | 7x4 | bidir | 10 | 0.70 / 0.90 | 0.18 | 0.80 | 24 | 0.38 | **yes** | yes |
+| 130 | Clips each element to be within a range (make the defau | 3x4 | causal | 3 | 0.33 / 0.67 | 0.80 | 1.00 | 4 | 0.50 | **yes** | yes |
+
+read:
+- **known k: 6 cases now qualify** under the pre-registered rule (neither
+  ablation reaches f1 1.0): 25, 58, 103, 111, 113, 130. on 25, 58 and 103 the
+  best is 0.75 (one of 4 nodes missed), on 111 0.80, 113 0.90, 130 0.67. so the
+  "no case qualifies" verdict above held only for the 7 hand-picked cases.
+- **hidden k: 12 cases qualify**: 25, 45, 56, 58, 67, 71, 82, 93, 103, 111, 113,
+  130 (plus 2 and 97 from above).
+- EAP is not a stronger floor on these either: among the 12 hidden-k cases it
+  reaches node f1 1.0 at known k on 56, 67 and 130 (on 130 the ablations do
+  not), and 0.50-0.80 on the other 9.
+- most qualifying cases are bidirectional, and the node the rankings miss is
+  often the layer-0 head of a `SelectorWidth` (zero ablation ranks a0.0 10th-13th
+  on 45, 58, 93, 103). from `node_roles` in the exports: a0.0 is the attention
+  half of `length` on 45, 58, 67, 71, 82, 111, of another selector width on 93
+  and 103, and of `hist` on 25 (where a0.1 is the `length` one). its mlp half is
+  m0 in every one of them. zeroing a head that only attends to BOS and to all
+  positions may change little because the mlp half can still read a near-constant
+  signal; not tested.
+- 113 ("invert if sorted") has 10 nodes and hidden-k f1 0.18, but uniform random
+  inputs are almost never sorted, so the nodes of that branch may hardly move
+  the metric on this data; not checked.
+
+caveats: as above (one seed, 200 inputs, uniform resample as corrupt input,
+node level). margins are often one node. the selection of study tasks from
+these is not made here (see docs/study.md and .bridge/STATUS.md).
 
 ## did not run, and why
 
 - **ACDC**: not run. EAP is run (above, in `src/interp_lens/circuits.py`,
   checked against first-order patch effects in `tests/test_circuits.py`).
-- **tracr cases beyond 3, 4, 13, 21, 2, 97**: not loaded. attention-only cases
-  and non-standard positional embeddings still raise `NotImplementedError`.
-- **case 13 fix**: diagnosed (job 118569, see above), not fixed.
+- **tracr cases 124 and 129**: not exported (their case files import
+  InterpBench's torch code and have their own sampler; needs a stub for
+  `circuits_benchmark.transformers.hooked_tracr_transformer` and the export to
+  call the case's own `sample_data`). 39 is ranked on uniform inputs, not its own sampler.
+- **edges.pkl hole in case 21**: a1.0 (attention half of the selector width) is
+  missing from the ground truth; reported, not changed (docs/rubric.md).
 - **llm agent baseline**: not run; needs the notebook helpers and a fixed local model.
 - **nnsight**: not used (see README). no remote or mps runs; nothing here was heavy.
 - **human study**: not run; needs irb approval first (docs/study.md).
