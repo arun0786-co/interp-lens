@@ -60,7 +60,9 @@ the pilot in docs/results.md already puts pressure on (1): on the InterpBench
 ioi model, ranking single components by zero-ablation effect recovers the 4
 ground-truth nodes exactly. the same holds on 6 tracr InterpBench cases when the
 circuit size is known (pilot, docs/results.md), so the study's main task is now
-naming what each node does. see docs/plan.md and docs/study.md.
+naming what each node does (rubric: docs/rubric.md). running all 84 tracr cases
+later found 6 where the ranking misses a node even with k known, so node
+finding is possible again on those. see docs/plan.md and docs/study.md.
 
 ## what is here
 

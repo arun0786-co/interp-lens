@@ -54,6 +54,13 @@ reaches edge f1 0.00-0.88. so the main study task is now role naming, with
 hidden-k finding on 2 and 97 as a secondary task. case 13 is excluded until its
 loaded model matches its targets.
 
+update 2026-12-07: case 13 fixed (its weights match the june 2024 program,
+InterpBench 8c785c4; accuracy 1.000; does not qualify). all 84 tracr cases
+were tried: 81 export, 76 new ones ranked. with k known, 6 qualify (25, 58,
+103, 111, 113, 130); with k hidden, 12 more qualify. node finding is
+therefore possible again as a study task; the choice between it and role
+naming (rubric in docs/rubric.md) is open.
+
 ## deliberately out of scope
 
 - "any model" support, hooks into arbitrary hf models, vlms in this repo.
