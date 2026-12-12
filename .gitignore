@@ -11,3 +11,5 @@ logs/
 .DS_Store
 .ada/
 .adaignore
+docs/journal/*.pdf
+docs/models/*.pdf
