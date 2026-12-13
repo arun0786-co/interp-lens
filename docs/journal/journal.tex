@@ -137,7 +137,9 @@ when & what changed \\
 2026-12-07 10:52 & Result: 76 more tracr cases ranked (job 119015). Six qualify with k known (25, 58, 103, 111, 113, 130); 12 with k hidden. \\
 2026-12-07 10:54 & Decision left open: role naming, or node finding on 4 of the 6 newly qualifying cases. \\
 2026-12-12 & This journal written. Tests rerun on the Mac: 32 passed. Check of margins and input lengths behind the qualifying verdicts (chapter~\ref{ch:dec12}). \\
-2026-12-12 & Council round journal-r1 with Gemini and the local model (chapter~\ref{ch:council}). \\
+2026-12-12 & Council round journal-r1 sent to Gemini and the local model (chapter~\ref{ch:council}). \\
+2026-12-13 & Council journal-r1 read: Gemini answered, the local model timed out. Confirmed points checked against the files; 6 go to the lead (study.md consistency, case 21, selection rule, gap cut, ties, EAP on 130). \\
+2026-12-13 & Journal fix: chapter~\ref{ch:dec12} ``Reading'' rewritten (113 is the sorted branch, not fixed length; zero-ablation misses not explained by fixed length; 25 resample miss is the length head; 111 resample misses \texttt{m0} and \texttt{m1}, not \texttt{a0.0}); EAP sentence added to chapter~\ref{ch:dec7}. \\
 \bottomrule
 \end{longtable}
 
@@ -179,7 +181,7 @@ Sources: \f{.bridge/STATUS.md} (updated 7 December), \f{docs/plan.md}, \f{docs/s
 
 \section{Open questions added on 12 December}
 
-Chapter~\ref{ch:dec12} shows that every exported tracr input has the same length (10 tokens including BOS), and that in several qualifying cases the missed node's ablation effect is near zero. Before choosing node-finding tasks from the 6 qualifying cases, it is worth knowing whether those cases still qualify when inputs vary in length. This is listed as a question for the lead; the journal does not change the plan.
+Chapter~\ref{ch:dec12} shows that every exported tracr input has the same length (10 tokens including BOS), and that in several qualifying cases the missed node's ablation effect is near zero. Before choosing node-finding tasks from the 6 qualifying cases, it is worth knowing whether those cases still qualify when inputs vary in length. This is listed as a question for the lead; the journal does not change the plan. Council round journal-r1 (chapter~\ref{ch:council}) agreed and added that \f{docs/study.md} must be made consistent with whichever task is chosen.
 
 %% =====================================================================
 \chapter{The basics}\label{ch:basics}
@@ -503,7 +505,7 @@ case & task (shortened) & k & \shortstack{known-k F1\\zero / res} & \shortstack{
 \end{tabular}
 \end{center}
 
-\textbf{Meaning.} With k known, 6 cases qualify: 25, 58, 103, 111, 113, 130. With k hidden, 12 qualify, plus 2 and 97. The earlier verdict held only for the hand-picked cases. Most qualifying cases are bidirectional, and the missed node is often the layer-0 head of a \texttt{SelectorWidth}; from the exported node roles, \texttt{a0.0} is the attention half of \texttt{length} on 45, 58, 67, 71, 82, 111, of another selector width on 93 and 103, and of \texttt{hist} on 25 (\f{docs/results.md}). The project's guess, not tested, is that zeroing a head that attends only to BOS and to all positions changes little because the MLP after it still reads a near-constant signal.
+\textbf{Meaning.} With k known, 6 cases qualify: 25, 58, 103, 111, 113, 130. With k hidden, 12 qualify, plus 2 and 97. The earlier verdict held only for the hand-picked cases. Most qualifying cases are bidirectional, and the missed node is often the layer-0 head of a \texttt{SelectorWidth}; from the exported node roles, \texttt{a0.0} is the attention half of \texttt{length} on 45, 58, 67, 71, 82, 111, of another selector width on 93 and 103, and of \texttt{hist} on 25 (\f{docs/results.md}). EAP is not uniformly weaker on these: at known k it reaches node F1 1.00 on 56, 67 and 130, and on 130 both ablations stay below (0.33 and 0.67) (\f{docs/results.md}; noted after council round journal-r1). The project's guess, not tested, is that zeroing a head that attends only to BOS and to all positions changes little because the MLP after it still reads a near-constant signal.
 
 \textbf{What could be wrong} (\f{docs/results.md}): one seed, 200 inputs, uniform resample as the corrupt input, node level, margins often one node. Case 113 (``invert if sorted'') is probably a sampling artifact: uniform random inputs are almost never sorted, so the nodes of that branch hardly move the metric; not checked. Chapter~\ref{ch:dec12} adds a check of the margins and the input lengths.
 
@@ -531,16 +533,16 @@ From \f{results/rank_cases_more.json} (\texttt{zero\_scores}, \texttt{resample\_
 \toprule
 case & missed node and its effect, against the wrong node that beat it \\
 \midrule
-58 & \texttt{a0.0} (length) at rank 12 (zero) and 11 (resample); resample effect of the 3rd true node \texttt{m1} is below $0.001$ while \texttt{a2.0} is $-29.8$. \\
+58 & \texttt{a0.0} (length) at rank 12 (zero) and 11 (resample). Under resample the true node \texttt{a2.0} has $-29.77$, and the true node \texttt{m1} only $0.00015$ (rank 12). \\
 103 & zero: \texttt{a0.0} ranks 10 with effect $-0.0$ after rounding. resample: true \texttt{m0} is $-0.00056$, below wrong \texttt{a0.3} at $-0.01611$. \\
-111 & resample: true \texttt{a0.0} $-0.00492$, \texttt{m1} $-0.00009$, against wrong \texttt{a0.1} $-0.00045$. zero: wrong \texttt{a0.2} $-6.36$ beats true \texttt{a2.0} $-3.16$, \texttt{m1} $-1.72$, \texttt{m2} $-0.79$. \\
+111 & resample: the missed true nodes are \texttt{m0} ($-0.00003$, the MLP half of \texttt{length}) and \texttt{m1} ($-0.00009$, a map of \texttt{length}), below wrong \texttt{a0.1} at $-0.00045$. zero: wrong \texttt{a0.2} $-6.36$ beats true \texttt{a2.0} $-3.16$, \texttt{m1} $-1.72$, \texttt{m2} $-0.79$. \\
 113 & one node dominates: \texttt{a6.0} $-3.008$ (zero), $-14.22$ (resample); every other true node is between $|10^{-5}|$ and $|0.004|$, mixed with wrong nodes of the same size. \\
-25 & zero: wrong \texttt{a0.2} $-70.66$ beats true \texttt{m1} $-48.51$. resample: true \texttt{a0.1} ranks 9. \\
+25 & zero: wrong \texttt{a0.2} $-70.66$ beats true \texttt{m1} $-48.51$. resample: true \texttt{a0.1} (the \texttt{length} head on this case) ranks 9 with effect $-0.0$ after rounding. \\
 130 & zero: wrong \texttt{a2.1} $-20.91$ and \texttt{a2.3} $-13.81$ beat true \texttt{m2} $-6.52$ and \texttt{m0}; resample: true \texttt{m0} $-0.0009$ below wrong \texttt{a2.1} $-0.02754$. \\
 \bottomrule
 \end{longtable}
 
-\textbf{Reading.} The qualifying cases are of two kinds. In 25, 130 and the zero column of 111, a wrong node has a large effect (tens of units) and outranks a true node: a person reading the sorted list would really be misled, which is what the selection rule is meant to find. In 58, 103, 113 and the resample column of 111, the true node's effect is at the level of rounding noise ($10^{-5}$ to $10^{-3}$), often a \texttt{length} or selector-width node on fixed-length inputs. There the case qualifies because the input distribution hides the node, not because the circuit is hard to read. A participant with either tool could not find such a node by ablation on these inputs either.
+\textbf{Reading} (revised after council round journal-r1, see chapter~\ref{ch:council}). The qualifying cases are of three kinds. (1) A wrong node has a large effect and outranks a true node: 25 and 130 under zero ablation, 111 under zero ablation. A person reading the sorted list would really be misled, which is what the selection rule is meant to find. (2) Under resample ablation, a true node that depends only on length or position has an effect at rounding level ($10^{-5}$ to $10^{-3}$): 58 (\texttt{a0.0}, \texttt{m1}), 103 (\texttt{m0}), 111 (\texttt{m0}, \texttt{m1}) and 25 (\texttt{a0.1}). Since clean and corrupt inputs have the same length and the same positions, such a node gives nearly the same output on both, so this kind is explained by the fixed length. On 103, \texttt{a0.0} is the selector width of \texttt{Select(indices, indices, TRUE)} (\f{data/tracr/case_103.json}, \texttt{rasp\_nodes}), which is the length under another name. (3) Case 113: nine of its ten true nodes have effects at rounding level under both ablations, but the cause is the sorted-input branch, which uniform random inputs almost never reach, not the fixed length. The fixed length does not explain the zero-ablation misses of \texttt{a0.0} on 58 and 103: zeroing removes the signal rather than swapping in an equal one. Why the trained model hardly reacts to zeroing these heads is not known; one guess is that the following MLP or a bias absorbs a near-constant input. Not every length node is missed either: on 45, 67, 71 and 82 \texttt{a0.0} is a \texttt{length} head and resample still reaches known-k F1 1.0, because the other nodes are even smaller. In kinds (2) and (3) a participant with either tool could not find the node by ablation on these inputs either.
 
 \textbf{What would settle it.} Re-export the qualifying cases with lengths drawn between \texttt{get\_min\_seq\_len} and \texttt{get\_max\_seq\_len} (if that is how InterpBench's own \texttt{sample\_data} draws them; not checked here, because the InterpBench code is not on this Mac) and rerun the ranking. This is a question for the lead; this journal changes no code or plan.
 
@@ -548,7 +550,28 @@ case & missed node and its effect, against the wrong node that beat it \\
 \chapter{Discussions with the outside models}\label{ch:council}
 \dated{every council round, with who said what, how each point was checked and what was decided}
 
-%% COUNCIL-R1
+\section{Round journal-r1: the newest result, the qualifying cases and the plan}
+\dated{sent 12 December 2026, 23:43; read and checked 13 December 2026}
+
+\textbf{What was asked.} One brief (\f{.bridge/council/20261212-234306-journal-r1/brief.md}) with the newest result (76 more tracr cases), the three main claims, the fixed-length check from chapter~\ref{ch:dec12} and the plan, plus \f{docs/results.md}, \f{src/interp_lens/circuits.py} and \f{docs/study.md}. Six questions: is the fixed-length argument right; are the scoring functions right; is the selection rule sound; role naming or node finding; what a reviewer would reject in the design; which journal claims the files do not support.
+
+\textbf{Who answered.} Gemini answered. The local model (qwen3.5 4B) failed: its call ended with \texttt{TimeoutError: timed out} after the 1500 s limit, while it was also serving queued calls from other projects. There is no local answer for this round.
+
+\textbf{What Gemini said, and how each point was checked.} The full table is in \f{.bridge/council/20261212-234306-journal-r1/synthesis.md}.
+\begin{itemize}\tightlist
+\item \emph{The study draft is inconsistent after the switch to role naming} (confirmed). \f{docs/study.md} still lists node F1 as a primary measure, pre-specifies its mixed model and 0.1 non-inferiority test only for F1, defines pilot success by median node F1, names two different warm-ups (a planted 2-layer model and IOI) and gives two sample-size ranges (16--24 and 16--32). Checked by reading the sections. For the lead.
+\item \emph{Resample effects of length- or position-only nodes are near zero by construction} (confirmed). The missed resample nodes on 58 (\texttt{m1}), 103 (\texttt{m0}), 111 (\texttt{m0}, \texttt{m1}) and 25 (\texttt{a0.1}) all read only \texttt{length} or \texttt{indices} by their exported \texttt{node\_roles}.
+\item \emph{113 is the sorted branch, not fixed length; fixed length does not explain zero-ablation misses; length heads on 45, 67, 71, 82 are still found by resample} (confirmed). The journal's chapter~\ref{ch:dec12} had grouped these too loosely and is fixed.
+\item \emph{Case 58's row mixes a wrong node of $-29.8$} (rejected: \texttt{a2.0} is a true node of 58; the row was reworded). \emph{103's \texttt{a0.0} is not a length node} (rejected: it is the selector width of \texttt{Select(indices, indices, TRUE)}, which is the length).
+\item \emph{The log-gap cut keeps noise tails} (confirmed as a weakness: it keeps 19 nodes on case 21 and 29 on IOI under zero ablation, \f{results/rank_cases.json}). Not shown to change a verdict, because the hidden-k floor takes the best of four cuts. Case 56 fails hidden k for another reason: its true \texttt{m0} has a resample effect of $-0.00179$ against $-17.2$ for \texttt{m1}.
+\item \emph{Ties are broken by node order} (confirmed in \f{circuits.py}). On the 5-decimal values saved in the JSON there are ties at the $k$ boundary on cases 20, 82 and 113 under zero ablation; none changes a known-k verdict.
+\item \emph{The selection rule needs a margin, several seeds and the cases' real input distributions} (agreed, as a recommendation for the lead).
+\item \emph{Role naming drops the automated baselines; the notebook with four helpers may be a handicapped baseline} (recorded as design objections for the lead). \emph{The rubric is missing} (rejected: it exists, it was not attached). \emph{\texttt{tracr\_metric} crashes on None outputs} (rejected: the export would fail first, and all 76 cases ranked).
+\item \emph{Claim 3 is overstated: EAP reaches node F1 1.00 on 130 where ablation does not} (confirmed; also on 56 and 67). Added to chapter~\ref{ch:dec7}.
+\end{itemize}
+
+\textbf{What was decided.} The journal was corrected (update log, 13 December). Nothing outside \f{docs/journal} was changed. Points for the lead: make \f{docs/study.md} consistent with the chosen task; decide whether to keep case 21; tighten the selection rule (margin, seeds, varied lengths, sorted inputs for 113) before choosing node-finding tasks; consider a noise floor for the log-gap cut and explicit tie handling; README still says 18 tests.
+
 
 \part{Chapters co-written by Gemini}\label{part:cowritten}
 \IfFileExists{coauthors/gemini/chapters.tex}{\input{coauthors/gemini/chapters}}{\chapter{Gemini's chapters}In preparation.}
