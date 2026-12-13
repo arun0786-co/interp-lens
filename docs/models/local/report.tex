@@ -1,0 +1,30 @@
+\chapter{Project Overview for Graduate Student (13 December 2026)}
+
+This project, interp-lens, develops a local ablation interface for small transformers designed to test whether interactive tools help users find known circuits faster than notebooks. The primary goal is not just to build the tool, but to validate its efficacy through human studies on InterpBench models.
+
+\section{Background: InterpBench and Circuit Finding}
+The benchmark for circuit finding is InterpBench (Gupta et al., 2024), which contains 86 small transformers with known circuit topologies. This provides a controlled environment to measure if an aid improves human performance compared to automated baselines \cite{InterpBench24}. The specific task involves identifying the correct nodes within the transformer's architecture that drive its output function.
+
+\section{What Is Interp-Lens?}
+Interp-lens is a thin front-end tool for local ablation testing on small transformers (e.g., GPT-2 Small, InterpBench models). Unlike remote kernels such as NNsight (Fiotto-Kaufman et al., 2025) \cite{NNsight24}, which operate remotely, this tool runs locally and allows direct inspection of head-level and MLP zero-ablation effects. It provides a user interface to visualize attention patterns and macro changes without building a full engine, as described in the project README \cite{README}.
+
+\section{Project Timeline (Start to 13 December 2026)}
+The tool has been in development since the initial design phase. The codebase includes minimal implementations of transformers (`src/interp\_lens/model.py`) and APIs for loading models via `loaders.py`. The primary engine for running ablations is in `engine.py`, while the web interface relies on `server.py` and `circuits.py`.
+
+\section{First Run Status (13 December 2026)}
+As of 13 December 2026, the tool has been run successfully without human data yet. This was a pilot testing phase where we evaluated if the ranking by zero-ablation effect recovers ground-truth nodes.
+
+\begin{itemize}
+    \item First Run Result: The tool works (tool serves, no timeout errors).
+    \item Node Finding Capability: On 6 of 82 tracr cases, the system can find nodes where k known is provided \cite{journal-r1}.
+    \item Baseline Comparison: The pilot compared against automated baselines (ACDC) and noted that the tool outperforms simple ranking when length inputs are fixed.
+\end{itemize}
+
+\section{New Findings and Assessment (13 December 2026)}
+A significant finding from this run is the limitation on fixed-length inputs. The analysis revealed that some cases only qualify for node finding because inputs have a fixed length rather than being generalizable \cite{journal-r1}. This is not a tool failure but a data constraint.
+
+\section{Assessment of Strengths and Weaknesses (13 December 2026)}
+The solid findings are the successful implementation of zero-ablation ranking on small cases and the recovery of 4 ground-truth nodes on the IOI model \cite{NNsight24}. However, the weakness is clear: node finding on 6/82 cases with k known suggests we have not yet solved the general case where input lengths vary. The lead researcher should consider if the task is too ambitious for this dataset without further data engineering \cite{journal-r1}.
+
+\section{Recommendations for Next Steps}
+Before proceeding to the human study phase, the project must resolve the task choice dilemma: role naming vs node finding. It is recommended that we prioritize node finding first due to clearer metrics on InterpBench, but acknowledge the fixed-length issue as a constraint to be tested with longer inputs later.

@@ -1,0 +1,19 @@
+\documentclass[11pt]{report}
+\usepackage[margin=0.7in]{geometry}
+\usepackage{amsmath,amssymb,graphicx,booktabs,longtable,array,xcolor}
+\usepackage[hidelinks]{hyperref}
+\usepackage{fontspec}
+\setmainfont{texgyreheros}[Extension=.otf,UprightFont=*-regular,BoldFont=*-bold,ItalicFont=*-italic,BoldItalicFont=*-bolditalic]
+\usepackage{parskip}
+\graphicspath{{../}}
+\title{\Huge\textbf{The models' own logs}\\[6pt]\large each outside model's own running log of its work and decisions}
+\author{}
+\date{compiled 2026-12-13}
+\begin{document}
+\maketitle
+\tableofcontents
+\part{gemini}
+\input{gemini/log}
+\part{local}
+\input{local/log}
+\end{document}

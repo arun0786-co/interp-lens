@@ -1,0 +1,27 @@
+\chapter{Log Entries}
+
+\section{Entry: 13 December 2026}
+
+\subsection{Actions Taken}
+I reviewed the project status files in `docs/` and `context/council/journal-r1`. I evaluated `docs/results.md` and the pilot scripts (`scripts/pilot\_ioi.py`). The code was checked against the current snapshot of `README.md` to ensure setup commands are valid.
+
+\subsection{Readings and Conclusions}
+I read `context/council/journal-r1/synthesis.md`. This journal provides a synthesis of earlier results. It confirms that node finding is possible on 6 cases but notes the fixed-length input issue as a blocker for generalization \cite{journal-r1}. I agree with the assessment that the current tool works well locally, but the metric (node f1 < 1.0) is too weak and does not account for margin or seeds \cite{journal-r1}.
+
+\subsection{Disagreements}
+I disagree with the lead's current focus on Role Naming as the main task choice while ignoring the fixed-length data issue. While role naming is a useful metric, it lacks the robustness of node finding which has been tested on 6 cases so far. The journal states that "fixed length does not explain zero-ablation misses," suggesting we must fix the resample logic for longer inputs first \cite{journal-r1}.
+
+\subsection{Recommendations}
+I recommend two specific actions immediately:
+\begin{enumerate}
+    \item Resolve the task choice (Role Naming vs Node Finding) by selecting one primary metric. Node finding should be prioritized due to its stronger signal on InterpBench models.
+    \item Tighten the selection rule in `docs/study.md`. The current rule requires "best known-k f1 < 1.0" which is too weak for publication. We must establish a margin threshold and handle noise-level nodes properly \cite{journal-r1}.
+\end{enumerate}
+Next steps include running the human study with these tightened criteria, but only after resolving the fixed-length data constraint to ensure validity.
+
+\section{Log References}
+\subsection{Files Consulted}
+- `docs/plan.md` (Project goals)
+- `docs/study.md` (Human study design)
+- `context/council/journal-r1/synthesis.md` (Previous analysis and model output)
+- `src/interp\_lens/circuits.py` (Implementation details for ranking)

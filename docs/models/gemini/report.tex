@@ -1,0 +1,172 @@
+\chapter{How this project works, from the basics}
+
+This report is written by Gemini for a student joining the \texttt{interp-lens} project. It explains the background from zero, records what the team ran and found from 5 December 2026 to 13 December 2026, and states my own judgement of which results are solid and which parts are weak. Every number comes from a file in this repository snapshot, and each number names that file.
+
+\section{The research question and current status}
+
+The \texttt{interp-lens} project has two parts: a local web interface for switching off parts of small transformer language models with buttons, and a pre-registered study design to test whether that interface helps people find or explain circuits faster than a code notebook (\nolinkurl{README.md}, \nolinkurl{docs/study.md}).
+
+The plan lists three hypotheses and a stop rule, called a \emph{kill criterion} (\nolinkurl{docs/plan.md}):
+\begin{itemize}
+\item H1 (main, pre-registered): on models whose true circuit is known, participants using the web interface submit a correct circuit faster than with a code notebook, at equal or better node F1.
+\item H2: participants with either tool reach lower node F1 than automated discovery methods run with default thresholds, while naming component roles that automated methods cannot produce.
+\item H3: a local language-model agent given the same notebook helper functions reaches lower F1 than people using the notebook.
+\item Kill criterion: if automated methods or simple ablation scoring already recover the circuits at higher F1 in seconds and people mostly copy those scores, reframe the study from circuit finding to interpretation (naming what each part does) or drop it; also drop the study if the pilot shows a time difference below about 20\% between interface and notebook at $n=16$ with no F1 gain.
+\end{itemize}
+
+No human data exists as of 13 December 2026. The study draft requires approval or a written exempt determination from an institutional review board (IRB), the ethics committee that reviews research with human participants, before any session runs, including the pilot (\nolinkurl{docs/study.md}). Everything done so far is tool verification and automated scoring of candidate study tasks.
+
+\section{Transformers, circuits, and known ground truth}
+
+A transformer reads a sequence of tokens (words, word pieces, letters, or integers) and produces a score, called a \emph{logit}, for each possible next token or output class at each position. Internally, each token position carries a vector called the \emph{residual stream}. The model is a stack of layers. Each layer contains an attention block made of several \emph{attention heads} and a two-layer neural network called an \emph{MLP} (multilayer perceptron) applied separately at each position (\nolinkurl{src/interp_lens/model.py}). Every head and every MLP reads from the residual stream and adds its output back into the residual stream.
+
+An attention head lets each position gather information from other positions. It projects the input into queries ($q$), keys ($k$), and values ($v$). The dot product between queries and keys produces an \emph{attention pattern}, a set of weights that sum to 1 over the positions a token can see. The head's output is the weighted sum of the values ($z$), multiplied by an output matrix $W_O$. In \emph{causal} attention (used in GPT-2 small), position $i$ can attend only to positions $\le i$. In \emph{bidirectional} attention (used in many synthetic models here), every position can attend to every other position (\nolinkurl{src/interp_lens/model.py}). In this repository, \texttt{a2.1} means head 1 of layer 2, and \texttt{m0} means the MLP of layer 0, counting from 0. The initial token-plus-position sum is \texttt{embed}, and the final residual stream is \texttt{out} (\nolinkurl{src/interp_lens/circuits.py}).
+
+GPT-2 small has 12 layers with 12 heads per layer, giving 144 heads and 12 MLPs, or 156 components in total (\nolinkurl{results/pilot_ioi.json}), with 548 MB of weights (\nolinkurl{docs/results.md}). In an ordinary trained transformer, we do not know which components perform a given task, so we cannot score whether a human participant found the right answer.
+
+To get a scorable ground truth, the project uses InterpBench (Gupta et al., 2024, \url{https://arxiv.org/abs/2407.14494}). InterpBench provides small transformers trained with strict interchange intervention training (SIIT) so that a chosen subset of heads and MLPs implements a known program. Each InterpBench case ships a file \texttt{edges.pkl} listing the ground-truth connections; the loader maps query, key, and value hooks to their parent head (\nolinkurl{src/interp_lens/loaders.py}, \texttt{\_hook\_to\_node}). A \emph{circuit} is that ground-truth set of nodes (heads and MLPs) and edges (connections between them).
+
+Most InterpBench cases come from RASP programs compiled by \texttt{tracr} (\nolinkurl{scripts/export_tracr.py}, \nolinkurl{docs/rubric.md}). RASP is a small sequence language built from four main operations used in this project:
+\begin{itemize}
+\item \nolinkurl{Select(keys, queries, predicate)} chooses which key positions each query position attends to.
+\item \nolinkurl{Aggregate(selector, values)} averages values at selected positions (or copies a single selected token). This compiles to an attention head.
+\item \texttt{Map} and \texttt{SequenceMap} apply a function at each position independently. These compile to MLPs.
+\item \nolinkurl{SelectorWidth(selector)} counts how many positions a selector matches. As documented in \nolinkurl{docs/rubric.md}, \texttt{tracr} compiles \texttt{SelectorWidth} into two components: an attention head that attends to the beginning-of-sequence token (\texttt{BOS}, at position 0) and to the selected positions, producing $1/(\text{count}+1)$ at \texttt{BOS}, followed by an MLP that converts that fraction into the integer count.
+\end{itemize}
+
+The project also uses the indirect object identification (IOI) task, where a prompt like ``When Mary and John went to the store, John gave a drink to'' should be completed with ``Mary'' (the indirect object, IO) not ``John'' (the repeated subject, S). Wang et al.\ (2022, \url{https://arxiv.org/abs/2211.00593}) mapped IOI heads in GPT-2 small (including name movers \texttt{a9.6}, \texttt{a9.9}, \texttt{a10.0}; negative name movers \texttt{a10.7}, \texttt{a11.10}; and S-inhibition heads \texttt{a7.3}, \texttt{a7.9}, \texttt{a8.6}, \texttt{a8.10}, as listed in \nolinkurl{docs/results.md}). InterpBench also includes a 6-layer, 4-head IOI model (30 components) whose ground truth is four nodes: \texttt{m0}, \texttt{a1.1}, \texttt{a2.1}, \texttt{a4.1} (\nolinkurl{results/pilot_ioi.json}).
+
+\section{Ablation, patching, and edge attribution patching}
+
+To \emph{ablate} a component means to replace its output during a forward pass and measure how much a task metric changes. The code in \nolinkurl{src/interp_lens/model.py} and \nolinkurl{src/interp_lens/circuits.py} uses two ablation types:
+\begin{itemize}
+\item \emph{Zero ablation} sets a head's $z$ or an MLP's output to zero (scale 0). This is what the web interface's macro grid displays when a user clicks a prompt (\nolinkurl{src/interp_lens/engine.py}).
+\item \emph{Resample ablation} (a form of \emph{activation patching}) replaces a component's activation on a \emph{clean} input with its activation on a paired \emph{corrupt} input. For IOI, the corrupt prompt keeps the same template and nouns with two new names (\nolinkurl{scripts/pilot_ioi.py}). For \texttt{tracr} cases, the corrupt input is another uniformly sampled sequence with the same index from a second dataset (\nolinkurl{scripts/export_tracr.py}, seed 43).
+\end{itemize}
+
+The project measures three metrics (\nolinkurl{src/interp_lens/circuits.py}):
+\begin{itemize}
+\item For IOI, the \emph{logit difference} $\text{logit}(\text{IO}) - \text{logit}(\text{S})$ at the final token position.
+\item For categorical \texttt{tracr} cases, the mean log-probability of the target class over all positions after \texttt{BOS} (where a perfect model scores near 0; for example, case 2 clean metric is $-1.67 \times 10^{-6}$ in \nolinkurl{results/rank_cases.json}).
+\item For numerical \texttt{tracr} cases, minus the mean squared error over non-\texttt{BOS} positions.
+\end{itemize}
+
+The \emph{effect} of ablating a node is the mean metric after ablation minus the clean metric. Sorting components by $|\text{effect}|$ gives the \emph{single-node ablation ranking}. Because the interface's macro grid colors every head and MLP by its zero-ablation effect, a single-node ranking is the simplest floor a human user could read off the screen (\nolinkurl{docs/study.md}).
+
+The repository also implements \emph{edge attribution patching} (EAP; Syed et al., 2023, \url{https://arxiv.org/abs/2310.10348}) in \nolinkurl{src/interp_lens/circuits.py}. Instead of running one forward pass per edge, EAP estimates the effect of patching an edge $u \to v$ from corrupt to clean activations using a first-order Taylor approximation in one clean forward pass, one corrupt forward pass, and one backward pass:
+\begin{equation}
+s(u \to v) = \big(\text{out}_u(\text{corrupt}) - \text{out}_u(\text{clean})\big) \cdot \frac{\partial\, \text{metric}}{\partial\, \text{in}_v},
+\end{equation}
+summed over positions and averaged over the batch (the batch mean factor $1/b$ is already inside the gradient of the mean metric). Because an attention head reads $q$, $k$, and $v$ separately, \texttt{eap\_scores} takes the maximum of $|s|$ across the three inputs as the edge score, and takes the signed sum of outgoing edge scores as a node's EAP score. A second automated baseline, ACDC (Conmy et al., 2023, \url{https://arxiv.org/abs/2304.14997}), prunes edges iteratively with full patching passes; ACDC is listed in \nolinkurl{docs/study.md} and has not been run yet.
+
+\section{How candidate circuits are scored}
+
+Let $P$ be the predicted node (or edge) set and $T$ be the ground-truth set of size $k = |T|$. Precision, recall, and $F_1$ are:
+\begin{equation}
+\text{precision} = \frac{|P \cap T|}{|P|}, \qquad \text{recall} = \frac{|P \cap T|}{|T|}, \qquad F_1 = \frac{2 \cdot \text{precision} \cdot \text{recall}}{\text{precision} + \text{recall}}.
+\end{equation}
+Under \emph{known $k$}, the ranking takes the top $k$ items, so $|P| = |T|$ and precision, recall, and $F_1$ are equal. For example, in \nolinkurl{results/rank_cases.json}, case 97 ($k = 6$) has true nodes \texttt{a0.0, m0, a2.0, a1.0, m1, m2}. Under zero ablation, the top six are \texttt{a1.0, m0, m1, m2, a2.0, a0.3}; \texttt{a0.0} ranks 8th, so 5 of 6 match and $F_1 = 5/6 = 0.833$. Under resample ablation, all 6 true nodes rank 1st through 6th, so $F_1 = 1.0$. The project defines \emph{best known-k F1} as the larger of zero and resample known-$k$ $F_1$, and says a case \emph{qualifies} for node finding if that best $F_1 < 1.0$ (\nolinkurl{scripts/rank_cases.py}, \nolinkurl{docs/study.md}).
+
+Under \emph{hidden $k$}, the solver is not told how many nodes are in the circuit. The automated floor in \nolinkurl{src/interp_lens/circuits.py} (\texttt{largest\_gap\_cut}) sorts $|\text{score}|$ in descending order and cuts at the largest drop between adjacent values, or at the largest drop in $\log(|\text{score}| + \epsilon)$ with $\epsilon = 10^{-6} \max(|\text{score}|)$. Taking case 2 zero ablation from \nolinkurl{results/rank_cases.json} (top effects $-5.53937$, $-2.52001$, $-0.5595$, $-0.0057$, $-0.00011$), the largest linear drop is $5.539 - 2.520 = 3.019$ after rank 1, keeping 1 of 5 true nodes ($F_1 = 2(1 \cdot 0.2)/(1 + 0.2) = 0.333$). In natural logs with $\epsilon = 5.54 \times 10^{-6}$, the gaps are $0.788$, $1.505$, $4.576$, $3.757$; the largest log gap sits after rank 3, keeping 3 of 5 true nodes ($F_1 = 0.750$). The file records \emph{best hidden-k F1} as the maximum over all four cuts (zero vs resample $\times$ linear gap vs log gap).
+
+The \emph{AUROC} (area under the receiver operating characteristic curve) measures the probability that a randomly chosen true node has a larger $|\text{score}|$ than a randomly chosen non-circuit node, counting exact ties as $0.5$. In case 2 resample ablation (\nolinkurl{results/rank_cases.json}), there are 5 true nodes and 15 non-circuit nodes (75 pairs); the true nodes rank 1, 2, 4, 5, 6 while non-circuit \texttt{m3} ranks 3rd, beating 3 true nodes, so $\text{AUROC} = (75 - 3)/75 = 0.96$.
+
+\section{Study design terms and statistical plan}
+
+The draft protocol in \nolinkurl{docs/study.md} uses a \emph{within-subject crossover} design: each participant completes 4 tasks, 2 with the web interface and 2 with the notebook, so each person is their own control. Task order follows a $4 \times 4$ \emph{Williams Latin square}, in which each task follows every other task exactly once to balance first-order carry-over effects, crossed with the two condition orders (interface first or notebook first) to form 8 sequences.
+
+For timed node finding, the draft specifies a \emph{mixed model} on $\log(\text{time})$ with fixed effects for condition and position (1--4) and random intercepts for participant and task. Exponentiating the condition coefficient gives the ratio of geometric mean times with a 95\% confidence interval. Node $F_1$ uses a \emph{non-inferiority} check with margin $0.1$ (interface $F_1$ not more than $0.1$ below notebook $F_1$). Sample size is targeted at 80\% \emph{power} (probability of detecting a true effect) for a 20\% time difference, using a 4-person pilot to estimate within-subject variance, bounded to 16--24 participants in the ethics section or 16--32 in the analysis section (\nolinkurl{docs/study.md}).
+
+For the \emph{role-naming} task, two raters blind to condition score each free-text description as 0 (wrong), 1 (partly right), or 2 (right) against \nolinkurl{docs/rubric.md}. Agreement is measured with \emph{linearly weighted Cohen's kappa} ($\kappa_w = 1 - D_o / D_e$), where $D_o$ is observed disagreement, $D_e$ is chance disagreement, and a 0-vs-2 discrepancy carries twice the weight of a 0-vs-1 discrepancy, reported with a bootstrap 95\% confidence interval over participants (\nolinkurl{docs/rubric.md}).
+
+
+\chapter{Chronological record and evaluation}
+
+\section{5 December 2026: the tool, IOI padding, and the IOI pilot}
+
+\textbf{What was built.} The initial commits built a minimal PyTorch GPT-2-style transformer with TransformerLens weight names and explicit per-head (\texttt{head\_scale}) and per-MLP (\texttt{mlp\_scale}) multipliers (\nolinkurl{src/interp_lens/model.py}), an engine supporting \texttt{run}, \texttt{macro}, and \texttt{head} queries (\nolinkurl{src/interp_lens/engine.py}), an append-only JSON-lines query log (\nolinkurl{src/interp_lens/log.py}), a view registry with a placeholder hook for a separate vision-language repository (\nolinkurl{src/interp_lens/views.py}), a FastAPI server (\nolinkurl{src/interp_lens/server.py}), and a plain JavaScript/SVG page (\nolinkurl{src/interp_lens/static/index.html}). Running \texttt{pytest} verified 18 tests on 5 December (\nolinkurl{docs/results.md}); the \nolinkurl{tests/} directory now contains 26 test functions (32 parameterized items, reported as ``32 passed'' in \nolinkurl{docs/journal/journal.tex} from a 12 December run, though \nolinkurl{README.md} still lists 18).
+
+\textbf{IOI padding discovery.} On plain English prompts, InterpBench IOI predicted the repeated subject instead of the indirect object. By reading the upstream training wrapper and running \nolinkurl{scripts/pad_sweep.py} on 60 BABA prompts (seed 0), the lead found that InterpBench IOI uses learned absolute positions trained at exact total length 24, left-padded with \texttt{<|endoftext|>} after \texttt{BOS} (\nolinkurl{results/pad_sweep.json}, Figure~\ref{fig:ioi}A). Top-1 IO accuracy is $1.000$ at length 24 and at most $0.317$ at every other length from 20 to 28.
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=\linewidth]{models/gemini/ioi_pad_and_ranking.png}
+\caption{5 December 2026 IOI findings. Left: InterpBench IOI achieves 1.00 accuracy only at length 24 (\nolinkurl{results/pad_sweep.json}). Right: on 100 prompts, single-node resample ablation places all four ground-truth nodes above a $>2\times$ gap (\nolinkurl{results/pilot_ioi.json}).}
+\label{fig:ioi}
+\end{figure}
+
+\textbf{GPT-2 small and InterpBench IOI pilot.} Running \nolinkurl{scripts/pilot_ioi.py} on 100 BABA prompts (seed 0, CPU only, \nolinkurl{results/pilot_ioi.json}) gave two clear checks:
+\begin{itemize}
+\item On GPT-2 small (clean mean logit difference $4.115$, top-1 accuracy $0.90$, macro median $0.623$\,s), negative name movers \texttt{a10.7} and \texttt{a11.10} are the two most positive heads under both zero ($+1.834$, $+1.047$) and resample ($+1.581$, $+0.979$) ablation. Name movers \texttt{a9.9} ($-1.059$) and \texttt{a10.0} ($-0.575$) and S-inhibition heads \texttt{a8.10} ($-0.511$) and \texttt{a7.9} ($-0.351$) appear in the resample top 10 most negative; under zero ablation, \texttt{a9.6} reverses sign ($+0.610$), consistent with backup compensation noted by Wang et al.\ (2022), while \texttt{m0} ($-5.382$ zero, $-2.950$ resample) and layer-0 heads show the largest raw effects.
+\item On InterpBench IOI (clean mean logit difference $31.196$, accuracy $1.00$, macro median $0.037$\,s), both zero and resample ablation place the 4 ground-truth nodes (\texttt{a2.1}, \texttt{a1.1}, \texttt{m0}, \texttt{a4.1}) in the top 4 with precision@4 $= 1.00$ and AUROC $= 1.00$. The 4th true node (\texttt{a4.1} $-27.717$ zero, \texttt{a1.1} $-27.121$ resample) has more than twice the magnitude of the 5th-ranked component (\texttt{m5} $-12.711$ zero, \texttt{a0.0} $-11.888$ resample), as shown in Figure~\ref{fig:ioi}B.
+\end{itemize}
+
+\textbf{Judgement (5 December).} The tool implementation and unit checks are solid: batched scales match Hugging Face hooks to $10^{-4}$ (\nolinkurl{tests/test_model.py}), and the padding check diagnosed a real model-loading requirement. The negative finding on InterpBench IOI is also solid: because reading the sorted macro list solves node finding at $k=4$ with a $2\times$ margin, IOI triggers the kill criterion for known-$k$ node finding and can be used only as a warm-up task.
+
+\section{6 December 2026: tracr support, 6 hand-picked cases, and switching to role naming}
+
+The minimal transformer was extended to support no layer normalization, bidirectional attention, and per-node residual inputs (\texttt{split}) for EAP gradients (\nolinkurl{src/interp_lens/model.py}, \nolinkurl{src/interp_lens/circuits.py}). Export scripts were built for the Ada CPU cluster to compile RASP programs with the \texttt{tracr} fork and sample 200 clean (seed 42) and 200 corrupt (seed 43) inputs (\nolinkurl{scripts/export_tracr.py}, \nolinkurl{jobs/export_tracr.sh}). After fixing an attribute name error (\texttt{model} instead of \texttt{assembled\_model}, job 118077), job 118479 exported cases 3, 4, 13, 21, 2, and 97, and job 118497 (later rerun as job 118952, \nolinkurl{results/rank_cases.json}) scored single-node ablation and EAP on those 6 cases plus 200-prompt IOI.
+
+\begin{center}
+\small
+\begin{tabular}{@{}lccccccc@{}}
+\toprule
+Case & $L \times H$ & $k$ & \shortstack{Known-$k$ F1\\zero / res} & \shortstack{Best\\hidden-$k$ F1} & \shortstack{EAP\\node F1} & \shortstack{EAP\\edge F1} & \shortstack{EAP edge\\AUROC} \\
+\midrule
+3 frac of x & $2\times 4$ & 2 & 1.00 / 1.00 & 1.00 & 1.00 & 0.75 & 0.99 \\
+4 open minus close & $2\times 4$ & 4 & 1.00 / 1.00 & 1.00 & 1.00 & 0.88 & 0.96 \\
+13 trend (8c785c4) & $2\times 4$ & 4 & 1.00 / 1.00 & 1.00 & 1.00 & 0.83 & 0.99 \\
+21 unique tokens & $4\times 4$ & 4 & 1.00 / 1.00 & 1.00 & 0.25 & 0.00 & 0.67 \\
+2 reverse & $4\times 4$ & 5 & 1.00 / 0.80 & 0.75 & 0.40 & 0.56 & 0.93 \\
+97 scale by max & $3\times 4$ & 6 & 0.83 / 1.00 & 0.91 & 0.83 & 0.64 & 0.88 \\
+IOI ($n=200$) & $6\times 4$ & 4 & 1.00 / 1.00 & 1.00 & 0.25 & 0.00 & 0.82 \\
+\bottomrule
+\end{tabular}
+\end{center}
+Table source: \nolinkurl{results/rank_cases.json} (job 118952, after case 13 was fixed on 7 December) and \nolinkurl{docs/results.md}.
+
+On 6 December, case 13 initially failed accuracy ($0.132$ clean, $-76.8$ metric), and \nolinkurl{scripts/check_case.py} showed its predictions matched targets shifted by one position on $0.873$ of positions (\nolinkurl{docs/journal/journal.tex}). Across the other 6 hand-picked cases, the better of zero and resample ablation reached known-$k$ F1 $= 1.00$ on every case, and hidden-$k$ cuts stayed below $1.00$ only on cases 2 ($0.75$) and 97 ($0.91$). EAP was weaker than single-node ablation on these 7 cases (node F1 $0.25$ on case 21 and IOI; edge F1 $0.00$ to $0.88$). Consequently, the lead triggered the kill criterion for known-$k$ node finding and switched the main study task in \nolinkurl{docs/study.md} to \emph{role naming}, keeping hidden-$k$ node finding on cases 2 and 97 as a secondary task.
+
+\section{7 December 2026: case 13 fix, the role rubric, and all 84 tracr cases}
+
+\textbf{Case 13 fix.} The lead traced case 13's mismatch to InterpBench's git history (\nolinkurl{docs/results.md}): the Hugging Face weights (\nolinkurl{13/ll_model.pth}) were uploaded on 2024-06-12, whereas InterpBench commit \texttt{bceb41a} on 2024-09-09 replaced the case 13 program. Re-exporting case 13 from InterpBench commit \texttt{8c785c4} (2024-06-12, job 118950) raised clean and corrupt accuracy from $0.132/0.119$ to $1.000/1.000$ (clean metric $-8.16 \times 10^{-7}$ in \nolinkurl{results/rank_cases.json}), matching \texttt{13/edges.pkl}.
+
+\textbf{Role-naming rubric.} \nolinkurl{docs/rubric.md} and \nolinkurl{docs/rubric_sheet.csv} were written for cases 2, 97, 21, and 4, specifying 0/1/2 criteria per node, 6 tie rules, and the blinded rater export plan. The rubric also documented a ground-truth defect in case 21: \texttt{tracr} compiles its \texttt{SelectorWidth} attention half to \texttt{a1.0}, but \texttt{21/edges.pkl} omits \texttt{a1.0} and leaves a gap between \texttt{m0} and \texttt{m1}.
+
+\textbf{All 84 tracr cases.} To test whether the 7 hand-picked cases were representative, \nolinkurl{jobs/export_tracr.sh} tried all 83 remaining tracr folders (job 118963; 81 compiled, while 124 and 129 failed because their case files import InterpBench's torch code and custom samplers; case 39 matched RASP on $0.965$ of inputs because it also has a custom sampler). Ranking the 76 newly exported cases in job 119015 (\nolinkurl{results/rank_cases_more.json}) gave clean accuracy $1.000$ on all 76 (60 causal). Circuit sizes are heavily skewed toward tiny circuits: 52 cases have 1 node, 12 have 2, 4 have 3, 5 have 4, 2 have 5, and 1 (case 113) has 10. On the 52 single-node cases, zero ablation gets known-$k$ F1 $= 0.0$ on 26 cases while resample ablation gets $1.0$ on all 52. EAP reaches known-$k$ node F1 $= 1.0$ on 44 of 76 cases.
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=\linewidth]{models/gemini/qualifying_cases.png}
+\caption{Known-$k$ node F1 on the 6 qualifying \texttt{tracr} cases from \nolinkurl{results/rank_cases_more.json} ($n=200$, fixed length 10). All 6 have best single-node ablation F1 $< 1.0$, while EAP reaches 1.00 on case 130.}
+\label{fig:qualifying}
+\end{figure}
+
+Under the pre-registered selection rule (best known-$k$ F1 $< 1.0$), 6 cases qualify: 25 ($0.75$), 58 ($0.75$), 103 ($0.75$), 111 ($0.80$), 113 ($0.90$), and 130 ($0.67$) (Figure~\ref{fig:qualifying}). Twelve cases qualify under hidden-$k$ (the 6 above plus 45, 56, 67, 71, 82, 93), in addition to 2 and 97. Unlike the 7 hand-picked cases, EAP outperforms single-node ablation on case 130 (EAP known-$k$ node F1 $= 1.00$ vs $0.33/0.67$) and ties resample at $1.00$ on cases 56 and 67 (\nolinkurl{docs/results.md}). This reopened the decision between role naming and node finding.
+
+\section{12 to 13 December 2026: fixed-length artifacts, council review, and overall assessment}
+
+While writing \nolinkurl{docs/journal/journal.tex} on 12 December, the lead noticed a major confound in \nolinkurl{scripts/export_tracr.py}: every input is sampled as \nolinkurl{np.random.choice(vals, size=max_len - 1)}, so every clean and corrupt input has fixed length 10 (including \texttt{BOS}) across all 14 local exports. In council round \texttt{journal-r1} (\nolinkurl{context/council/20261212-234306-journal-r1/brief.md}, \nolinkurl{gemini.md}, \nolinkurl{synthesis.md}), I reviewed the code, results, and study design; the local model timed out after 1500\,s and produced no answer. Checking the exported \texttt{node\_roles} and \nolinkurl{results/rank_cases_more.json} (\nolinkurl{docs/journal/journal.tex} ch.~12, \nolinkurl{synthesis.md}) separates the 6 qualifying cases into three groups:
+\begin{enumerate}
+\item \textbf{True non-circuit interference under zero ablation (valid failure of zero ranking):} in cases 25 (\texttt{a0.2} $-70.66$ vs true \texttt{m1} $-48.51$), 111 (\texttt{a0.2} $-6.359$ vs true \texttt{a2.0} $-3.161$, \texttt{m1} $-1.725$, \texttt{m2} $-0.793$), and 130 (\texttt{a2.1} $-20.911$ and \texttt{a2.3} $-13.813$ vs true \texttt{m2} $-6.523$ and \texttt{m0} $-0.032$), non-circuit nodes show large zero-ablation effects that outrank true nodes.
+\item \textbf{Fixed-length resample artifacts:} under resample ablation, nodes that read only sequence \texttt{length} or fixed \texttt{indices} output nearly identical activations on every clean and corrupt length-10 sequence, forcing their resample effect down to SIIT noise ($10^{-5}$ to $10^{-3}$) by construction. This accounts for the missed resample nodes in case 25 (\texttt{a0.1}, \texttt{length}, $-0.0$), case 58 (\texttt{m1}, $0.00015$; plus \texttt{a0.0} at rank 11), case 103 (\texttt{m0}, $-0.00056$), and case 111 (\texttt{m0} $-0.00003$, \texttt{m1} $-0.00009$). Note that fixed length does \emph{not} explain why zero ablation misses \texttt{a0.0} on cases 58 and 103, since zeroing removes the signal instead of swapping an equal length-10 activation; and on cases 45, 67, 71, and 82, \texttt{a0.0} is also a \texttt{length} head yet resample ablation still hits known-$k$ F1 $= 1.00$.
+\item \textbf{Uniform-sampling artifact on case 113:} case 113 (``invert if sorted'', $k=10$) has 9 of 10 true nodes between $10^{-5}$ and $0.004$ under both ablations, not from fixed length, but because uniform random sampling of 9 tokens almost never produces an ascending sorted sequence, leaving the conditional branch inactive on $n=200$ inputs.
+\end{enumerate}
+
+\textbf{What is solid vs what is weak as of 13 December 2026.} Table~\ref{tab:assessment} summarizes my judgement of the current project state.
+
+\begin{longtable}{@{}p{0.25\linewidth}p{0.19\linewidth}>{\raggedright\arraybackslash}p{0.50\linewidth}@{}}
+\toprule
+Part of project & Status & Basis in repository files \\
+\midrule
+Transformer, engine, logging, server & Solid & Verified against Hugging Face hooks, finite differences, and API checks across 26 test functions / 32 items (\nolinkurl{tests/}, \nolinkurl{docs/journal/journal.tex}). \\
+IOI padding and triviality of IOI finding & Solid & Exact length-24 peak ($1.000$ vs $\le 0.317$) in \nolinkurl{results/pad_sweep.json}; $>2\times$ gap above rank 5 in \nolinkurl{results/pilot_ioi.json}. \\
+Case 13 historical fix and 82-case loader check & Solid & Re-export at \texttt{8c785c4} gives $1.000$ accuracy (\nolinkurl{results/rank_cases.json}); 76 new cases load at $1.000$ accuracy (\nolinkurl{results/rank_cases_more.json}). \\
+Qualifying node-finding set (25, 58, 103, 111, 113, 130) & Weak (confounded) & Fixed length hides length/position nodes under resample (25, 58, 103, 111); uniform sampling starves 113; selection rule lacks margin and multi-seed checks (\nolinkurl{scripts/export_tracr.py}, \nolinkurl{docs/journal/journal.tex} ch.~12). \\
+Hidden-$k$ log-gap automated floor & Weak (code flaw) & \nolinkurl{largest_gap_cut(log=True)} uses $\epsilon = 10^{-6}\max$, causing cuts inside noise tails (19/20 nodes on case 21 zero, 29/30 on IOI zero in \nolinkurl{results/rank_cases.json}). Ties also break by insertion order (\nolinkurl{src/interp_lens/circuits.py}). \\
+Pre-registration draft (\nolinkurl{docs/study.md}) & Weak (inconsistent) & Main task switched to role naming, but \nolinkurl{docs/study.md} still lists node F1 as primary measure, pilot criterion, and mixed-model outcome; warm-up and $n$ ranges contradict each other; case 21 omits \texttt{a1.0} (\nolinkurl{docs/rubric.md}). \\
+Human data, ACDC, LLM agent, notebook logger & Not done & No IRB approval, no human sessions, no ACDC or agent runs, no blinded rubric export script (\nolinkurl{docs/study.md}, \nolinkurl{docs/results.md}). \\
+\bottomrule
+\caption{Assessment of project components as of 13 December 2026.}
+\label{tab:assessment}
+\end{longtable}
