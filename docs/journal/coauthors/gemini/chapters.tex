@@ -1,0 +1,472 @@
+%% Written by gemini. Last updated 15 December 2026.
+%% LaTeX fragment included by docs/journal/journal.tex (no preamble).
+
+\chapter{First-principles guide: ablations, patching, scoring, and tracr}
+\noindent\textit{Written by gemini. Date: 15 December 2026.}
+
+This chapter explains the mathematical and technical machinery behind \texttt{interp-lens} from zero background. Every definition starts from first principles, and every worked example uses numbers saved in this repository. Earlier summaries written on 13 December 2026 live in \texttt{docs/models/gemini/report.tex} and \texttt{docs/models/gemini/log.tex}; this chapter expands them into full derivations and worked calculations as of 15 December 2026.
+
+\section{Transformers, the residual stream, and why additivity allows ablation}
+
+A transformer language model takes a sequence of integer token identifiers $x = (x_0, x_1, \dots, x_{T-1})$ of length $T$ and returns a vector of unnormalized scores, called \emph{logits}, over a vocabulary of size $V$ at each position $t \in \{0, \dots, T-1\}$. Passing the logits at position $t$ through the softmax function gives next-token or output-class probabilities:
+\[
+P(y_t = c \mid x) = \frac{\exp(\text{logit}_{t,c})}{\sum_{c'=0}^{V-1} \exp(\text{logit}_{t,c'})}.
+\]
+
+Internally, the model maintains a sequence of vectors $r_t \in \mathbb{R}^{d_{\text{model}}}$, one per position $t$, called the \emph{residual stream}. In \texttt{src/interp\_lens/model.py}, the initial residual stream combines a token embedding lookup $W_E[x_t]$ and a learned positional embedding $W_{\text{pos}}[t]$:
+\[
+r^{(0)}_t = W_E[x_t] + W_{\text{pos}}[t].
+\]
+The model then applies $L$ layers indexed by $l = 0, \dots, L-1$. Each layer has two sub-blocks: an \emph{attention block} containing $H$ parallel \emph{attention heads} ($h = 0, \dots, H-1$), and a two-layer \emph{MLP} (multilayer perceptron) applied identically at each position. Crucially, every head and every MLP reads the current residual stream and \emph{adds} its output back into it. Ignoring layer normalization for a moment, the final residual stream before unembedding is a direct sum:
+\begin{equation}
+r^{\text{final}} = r^{(0)} + \sum_{l=0}^{L-1} \left( \sum_{h=0}^{H-1} \text{result}_{l,h} + b_{O,l} \right) + \sum_{l=0}^{L-1} \text{mlp}_l.
+\label{eq:residual-sum}
+\end{equation}
+Here $\text{result}_{l,h} = z_{l,h} W_{O,l,h} \in \mathbb{R}^{T \times d_{\text{model}}}$ is head $(l,h)$'s output vector, $b_{O,l}$ is the layer's attention bias, and $\text{mlp}_l$ is layer $l$'s MLP output. In this project, component names follow TransformerLens conventions: \texttt{a2.1} is head 1 of layer 2, \texttt{m0} is the MLP of layer 0, \texttt{embed} is $r^{(0)}$, and \texttt{out} is $r^{\text{final}}$ (\texttt{src/interp\_lens/circuits.py}).
+
+Inside each attention head $(l,h)$, the layer's normalized input is projected into \emph{queries} $q \in \mathbb{R}^{T \times d_{\text{head}}}$, \emph{keys} $k \in \mathbb{R}^{T \times d_{\text{head}}}$, and \emph{values} $v \in \mathbb{R}^{T \times d_{\text{head}}}$. Scaled dot products between queries and keys form the attention scores:
+\[
+S_{i,j} = \frac{q_i \cdot k_j}{\sqrt{d_{\text{head}}}}.
+\]
+In a \emph{causal} transformer (such as GPT-2 small), position $i$ can attend only to positions $j \le i$, so $S_{i,j}$ is set to $-\infty$ for $j > i$. In a \emph{bidirectional} transformer (such as many \texttt{tracr} models), every position $i$ can attend to every position $j \in \{0, \dots, T-1\}$ (\texttt{src/interp\_lens/model.py}). Applying softmax across the key index $j$ yields the \emph{attention pattern} $\alpha_{i,j}$ with $\sum_j \alpha_{i,j} = 1$, and the head's pre-output vector is the weighted average of values:
+\[
+z_{i} = \sum_{j=0}^{T-1} \alpha_{i,j} v_j, \qquad \text{result}_i = z_i W_{O,l,h}.
+\]
+Because every component adds to the residual stream in Equation~\eqref{eq:residual-sum}, each head or MLP can be switched off or replaced independently to measure its contribution to a task metric.
+
+The project tracks three task metrics in \texttt{src/interp\_lens/circuits.py}:
+\begin{itemize}
+\item \emph{Logit difference} for indirect object identification (IOI): at the final position $T-1$, $\text{logit}(\text{IO}) - \text{logit}(\text{S})$, averaged over prompts (\texttt{logit\_diff\_metric}), where IO is the indirect object name and S is the repeated subject name.
+\item \emph{Mean target log-probability} for categorical \texttt{tracr} cases: $\log P(y_t = \text{target}_t \mid x)$ averaged over all valid positions $t \ge 1$ (excluding position 0, the beginning-of-sequence token \texttt{BOS}, and any negative undefined target; \texttt{tracr\_metric}). A model with near-perfect probability 1 scores close to $0$ (for instance, $-1.67 \times 10^{-6}$ on case 2 in \texttt{results/rank\_cases.json}).
+\item \emph{Minus mean squared error} for numerical \texttt{tracr} cases: $-\frac{1}{B(T-1)}\sum_{b, t \ge 1} (\text{logit}_{b,t,0} - \text{target}_{b,t})^2$, again skipping \texttt{BOS} (\texttt{tracr\_metric}).
+\end{itemize}
+
+\section{Zero ablation, resample ablation, and activation patching}
+
+To \emph{ablate} a component means to overwrite its activation during a forward pass and record how much a metric $M$ changes:
+\[
+\text{effect}(u) = M(\text{ablated } u) - M(\text{clean}).
+\]
+When ablating a critical component hurts performance, $M$ drops and $\text{effect}(u)$ is negative. A negative-acting component (one that suppresses the right answer) produces a positive $\text{effect}(u)$ when removed. Ranking components by $|\text{effect}(u)|$ produces the \emph{single-node ablation ranking}.
+
+\subsection{Activation patching and resample ablation}
+
+\emph{Activation patching} is the general operation: run the model on a \emph{corrupt} input $x^{\text{corrupt}}$, save the internal activation of component $u$, and paste that saved activation into a run on a \emph{clean} input $x^{\text{clean}}$ while keeping all other inputs at their clean values. In \texttt{src/interp\_lens/model.py}, \texttt{Transformer.run} implements this with a \texttt{patch} dictionary:
+\begin{itemize}
+\item \texttt{z\_src} of shape $[b, L, H, T, d_{\text{head}}]$ with boolean mask \texttt{z\_mask} $[b, L, H]$ replaces $z_{l,h}$ before multiplication by $W_O$.
+\item \texttt{mlp\_src} of shape $[b, L, T, d_{\text{model}}]$ with boolean mask \texttt{mlp\_mask} $[b, L]$ replaces the MLP output $\text{mlp}_l$.
+\end{itemize}
+
+\emph{Resample ablation} is single-node activation patching where $x^{\text{corrupt}}$ is drawn from the same task distribution as $x^{\text{clean}}$, preserving syntax and structure while changing token identities:
+\begin{itemize}
+\item For IOI (\texttt{scripts/pilot\_ioi.py}), $x^{\text{clean}}$ fills a BABA template with names $(A, B)$ while $x^{\text{corrupt}}$ fills the same template and nouns with two fresh names $(C, D)$.
+\item For \texttt{tracr} cases (\texttt{scripts/export\_tracr.py}), $x^{\text{clean}}$ is drawn with seed 42 and $x^{\text{corrupt}}$ is drawn with seed 43; each clean example $i$ is patched from corrupt example $i$.
+\end{itemize}
+Because the corrupt activation has the natural mean, norm, and scale of a real forward pass on the task distribution, resample ablation avoids pushing downstream layers off-distribution.
+
+\subsection{Zero ablation}
+
+\emph{Zero ablation} sets a component's output to the zero vector:
+\[
+z_{l,h} \leftarrow \text{head\_scale}[b,l,h] \cdot z_{l,h} \quad \text{with } \text{head\_scale}=0, \qquad \text{mlp}_l \leftarrow \text{mlp\_scale}[b,l] \cdot \text{mlp}_l \quad \text{with } \text{mlp\_scale}=0.
+\]
+In \texttt{src/interp\_lens/engine.py}, \texttt{Engine.macro} stacks $1 + (L \cdot H + L)$ copies of the prompt scales into one batch so every head and every MLP is zero-ablated alone in one batched forward pass (split into chunks of 64). This is what colors the interface's macro grid.
+
+Zero ablation requires no corrupt prompt, which makes it fast and simple in an interactive interface. Its weakness is distribution shift: if a component normally adds a large constant offset or bias-like vector to the residual stream on every input, setting it to zero moves downstream layers into a regime they never saw during training. Furthermore, in InterpBench models trained with SIIT (strict interchange intervention training), non-circuit nodes are trained to be invariant to \emph{interchange} (resampling), not to zeroing.
+
+\subsection{Worked examples from 5 December 2026}
+
+\textbf{Date: 5 December 2026.} Three results from \texttt{results/pad\_sweep.json} and \texttt{results/pilot\_ioi.json} illustrate how these interventions behave in practice:
+
+\begin{enumerate}
+\item \emph{Positional sensitivity before ablation (\texttt{results/pad\_sweep.json}).} Before running IOI ablations, the lead tested why InterpBench IOI failed on unpadded prompts. A sweep over total length on 60 BABA prompts (seed 0, left-padded with \texttt{<|endoftext|>} after \texttt{BOS}) showed top-1 IO accuracy of $0.053$ at length 20 (3 skipped), $0.133$ at 21, $0.167$ at 22, $0.300$ at 23, $1.000$ at 24, $0.317$ at 25, $0.283$ at 26, $0.067$ at 27, and $0.033$ at 28. Because the model learned absolute positions at exact length 24, \texttt{loaders.py} sets \texttt{fixed\_len = 24} for IOI.
+
+\item \emph{Zero vs resample sign flip in GPT-2 small (\texttt{results/pilot\_ioi.json}).} On 100 BABA prompts (clean mean logit difference $4.115$, top-1 IO on $90/100$, macro median $0.623$\,s), negative name movers \texttt{a10.7} and \texttt{a11.10} are the two most positive components under both zero ($+1.834$, $+1.047$) and resample ($+1.575$, $+0.978$) ablation. Name movers \texttt{a9.9} ($-1.059$) and \texttt{a10.0} ($-0.575$) drop the logit difference under resample ablation, and \texttt{a9.6} drops it slightly ($-0.156$). Under zero ablation, however, \texttt{a9.6} changes sign to $+0.611$, consistent with backup name-mover compensation when \texttt{a9.6} is zeroed. Meanwhile, \texttt{m0} shows the largest magnitude under both ($-5.382$ zero, $-2.953$ resample), even though early token-processing MLPs are outside Wang et al.'s (2022) named IOI head classes.
+
+\item \emph{Zero vs resample on InterpBench IOI (\texttt{results/pilot\_ioi.json}).} On the 6-layer, 4-head InterpBench IOI model (30 components, clean mean logit difference $31.196$, accuracy $1.00$, macro median $0.037$\,s), the ground truth from \texttt{ioi/edges.pkl} is $\{\texttt{m0}, \texttt{a1.1}, \texttt{a2.1}, \texttt{a4.1}\}$. Zero ablation ranks them:
+\[
+\texttt{a2.1}\ (-56.398),\ \texttt{a1.1}\ (-36.546),\ \texttt{m0}\ (-31.822),\ \texttt{a4.1}\ (-27.683),
+\]
+followed by fifth-place \texttt{m5} at $-12.711$. Resample ablation ranks them:
+\[
+\texttt{a2.1}\ (-56.895),\ \texttt{m0}\ (-31.234),\ \texttt{a4.1}\ (-29.335),\ \texttt{a1.1}\ (-27.121),
+\]
+followed by fifth-place \texttt{a0.0} at $-11.888$. Both methods recover the four true nodes with more than a $2\times$ margin over the best non-circuit node.
+
+\item \emph{Zero-ablation instability on single-node tracr cases (\texttt{results/rank\_cases\_more.json}).} Across the 52 one-node \texttt{tracr} cases ranked on 7 December 2026, resample ablation puts the true node at rank 1 on all 52 cases, whereas zero ablation gets 0 of 1 right on 26 of the 52 cases because zeroing a non-circuit bias or intermediate state breaks the residual stream more than resampling does.
+\end{enumerate}
+
+\section{Edge attribution patching and its first-order derivation}
+
+Single-node ablation isolates \emph{which components} matter, not \emph{which connections} between them carry the signal. To test every edge $u \to v$ by exact activation patching would require one forward pass per edge. In a $6\times 4$ model like InterpBench IOI there are 32 nodes (`embed`, 24 heads, 6 MLPs, `out`) and $460$ candidate edges (\texttt{results/rank\_cases.json}, \texttt{n\_candidate\_edges}); in GPT-2 small there are thousands. \emph{Edge attribution patching} (EAP; Syed et al., 2023) estimates all edge patching effects in constant time: one corrupt forward pass, one clean forward pass, and one backward pass.
+
+\subsection{Separating edges in the forward pass}
+
+In Equation~\eqref{eq:residual-sum}, node $v$ reads the sum of all earlier outputs:
+\[
+\text{in}_v(\text{clean}) = \text{embed}(\text{clean}) + \sum_{u < v} \text{out}_u(\text{clean}) + \text{biases}.
+\]
+Here $u < v$ means $u$ precedes $v$ in the topological order of \texttt{graph\_order} in \texttt{src/interp\_lens/circuits.py} (\texttt{embed}, then per layer its heads in parallel followed by its MLP, then \texttt{out}; heads in the same layer do not connect to one another, verified in \texttt{candidate\_edges}).
+
+Patching only the single edge $u \to v$ from corrupt to clean means replacing $u$'s contribution inside $v$'s input while leaving $u$'s contributions to every other node $v' \ne v$ at their clean values, and leaving every other node's contribution to $v$ at its clean value. Define the activation difference of node $u$:
+\[
+\Delta_u = \text{out}_u(\text{corrupt}) - \text{out}_u(\text{clean}) \in \mathbb{R}^{B \times T \times d_{\text{model}}}.
+\]
+Under the exact single-edge patch $u \to v$, the input to node $v$ shifts from $\text{in}_v(\text{clean})$ to $\text{in}_v(\text{clean}) + \Delta_u$, and every other input stream in the network stays unperturbed.
+
+\subsection{First-order Taylor derivation}
+
+Treat the task metric $M$ as a differentiable scalar function $M(\text{in}_v + \delta_v)$ of an auxiliary perturbation $\delta_v \in \mathbb{R}^{B \times T \times d_{\text{model}}}$ added directly to node $v$'s input on the clean run, with $\delta_v = 0$ giving $M_{\text{clean}}$. Expanding $M(\text{in}_v + \delta_v)$ in a Taylor series around $\delta_v = 0$ to first order gives:
+\[
+M(\text{in}_v + \delta_v) - M(\text{in}_v) = \left\langle \left.\frac{\partial M}{\partial \delta_v}\right|_{\delta_v=0},\, \delta_v \right\rangle + O(\|\delta_v\|^2),
+\]
+where $\langle A, B \rangle = \sum_{b=0}^{B-1} \sum_{t=0}^{T-1} \sum_{d=0}^{d_{\text{model}}-1} A_{b,t,d} B_{b,t,d}$ is the elementwise inner product summed over batch, position, and residual dimension. Substituting $\delta_v = \Delta_u$ yields the EAP score of edge $u \to v$:
+\begin{equation}
+s(u \to v) = \sum_{b,t,d} \big(\text{out}_{u}(\text{corrupt}) - \text{out}_{u}(\text{clean})\big)_{b,t,d} \cdot \left(\frac{\partial M}{\partial \text{in}_v}\right)_{b,t,d}.
+\label{eq:eap}
+\end{equation}
+Notice the batch averaging factor: because the metric $M$ in \texttt{tracr\_metric} and \texttt{logit\_diff\_metric} is already a mean over the $B$ examples in the batch, $\frac{\partial M}{\partial \text{in}_{v,b}}$ already contains the factor $\frac{1}{B}$. Summing $\Delta_u \cdot \frac{\partial M}{\partial \text{in}_v}$ over $b, t, d$ therefore equals the batch average of the per-example dot products without an extra division by $B$.
+
+\subsection{How the code computes EAP and verifies it}
+
+In \texttt{src/interp\_lens/model.py}, \texttt{Transformer.run} accepts a \texttt{split} dictionary containing zero tensors \texttt{q}, \texttt{k}, \texttt{v} (shape $[b, L, H, t, d_{\text{model}}]$), \texttt{mlp} ($[b, L, t, d_{\text{model}}]$), and \texttt{out} ($[b, t, d_{\text{model}}]$). On the clean pass, \texttt{eap\_scores} in \texttt{src/interp\_lens/circuits.py} passes \texttt{split} with \texttt{requires\_grad=True}:
+\begin{itemize}
+\item For each attention head $(l, h)$, the model adds \texttt{split["q"][:, l, h]}, \texttt{split["k"][:, l, h]}, and \texttt{split["v"][:, l, h]} to the residual stream $x$ before layer norm $\text{ln}_1$ and before multiplying by $W_Q, W_K, W_V$.
+\item For each MLP $l$, it adds \texttt{split["mlp"][:, l]} to $x$ before $\text{ln}_2$.
+\item Before the final layer norm and unembedding, it adds \texttt{split["out"]} to $x$.
+\end{itemize}
+Because all tensors in \texttt{split} are zero, the forward pass produces the exact clean logits (tested in \texttt{tests/test\_circuits.py}, \texttt{test\_split\_zero\_matches\_forward}), while calling \texttt{m.backward()} populates \texttt{split[...].grad} with $\frac{\partial M}{\partial \text{in}_v}$ at every entry point.
+
+An attention head reads its input three times ($q, k, v$), whereas InterpBench's \texttt{edges.pkl} promotes $q/k/v$ hooks to the parent head (\texttt{\_hook\_to\_node} in \texttt{loaders.py}). Accordingly, \texttt{eap\_scores} computes three raw scores $s_q, s_k, s_v$ for an edge $u \to a_{l,h}$ and takes $\max(|s_q|, |s_k|, |s_v|)$ as the edge magnitude. For a node $u$, its EAP node score is the signed sum of all its outgoing raw edge scores:
+\[
+s_{\text{node}}(u) = \sum_{v > u} \sum_{c \in \text{inputs}(v)} \left\langle \Delta_u, \frac{\partial M}{\partial \text{in}_{v,c}} \right\rangle = \left\langle \Delta_u, \sum_{v > u} \sum_{c} \frac{\partial M}{\partial \text{in}_{v,c}} \right\rangle = \left\langle \Delta_u, \frac{\partial M}{\partial \text{out}_u} \right\rangle.
+\]
+By the multivariate chain rule, summing over all downstream entry points $v > u$ recovers the exact first-order effect of patching node $u$'s full output $\text{out}_u$. Both identities are verified numerically by finite differences in \texttt{tests/test\_circuits.py}: \texttt{test\_eap\_edge\_score\_is\_first\_order\_patch\_effect} adds $\varepsilon \Delta_{a0.1}$ to \texttt{split} in float64 ($\varepsilon = 10^{-6}$) and checks against \texttt{edges\_raw}, and \texttt{test\_eap\_node\_score\_matches\_output\_gradient} checks \texttt{nodes["m0"]} against finite differences of \texttt{patch} ($\varepsilon = 10^{-3}$).
+
+\subsection{When the first-order approximation succeeds and when it fails}
+
+When $M$ is close to linear in intermediate activations, EAP matches exact patching. On nonlinear models, two problems arise: zero or saturated gradients on the clean pass (for example, when softmax attention patterns or log-probabilities near probability $1.0$ have tiny derivatives), and interaction terms where changing an activation by $\Delta_u$ crosses a nonlinearity threshold that the tangent slope at $\text{clean}$ misses.
+
+\textbf{Worked comparison (6--7 December 2026, \texttt{results/rank\_cases.json} and \texttt{results/rank\_cases\_more.json}).}
+\begin{itemize}
+\item On InterpBench IOI ($n=200$, $k_{\text{nodes}}=4$, $k_{\text{edges}}=7$, $460$ candidate edges), clean mean logit difference is high ($31.196$ on $n=100$) and EAP fails badly at known $k$: EAP node $F_1 = 0.25$ and EAP edge $F_1 = 0.00$ (top edges sit in later layers like \texttt{a4.1->m4}, \texttt{m0->out}, \texttt{m5->out}, while the true edge \texttt{a1.1->a2.1} ranks 278 of 460; \texttt{docs/results.md}). Single-node ablation gets node $F_1 = 1.00$.
+\item On \texttt{tracr} case 20 (spam detection, $k=1$, \texttt{m0}), clean accuracy is $1.000$ and the clean mean log-probability is $0.0$ (\texttt{results/rank\_cases\_more.json}). Because the model outputs near-certain logits with vanishing log-prob gradient on clean inputs, every EAP node score and top-20 EAP edge score in the file is $0.0$ (EAP node $F_1 = 0.0$, AUROC $= 0.50$), while resample ablation gets \texttt{m0} at $-235.615$ ($F_1 = 1.00$).
+\item On \texttt{tracr} case 130 (clip to range $[2, 7]$, $k=3$, \texttt{results/rank\_cases\_more.json}), the reverse happens: zero ablation gets node $F_1 = 0.33$ and resample gets $0.67$ (missing \texttt{m0} at rank 5, $-0.00090$, behind wrong \texttt{a2.1} at $-0.02754$), whereas EAP reaches node $F_1 = 1.00$ (AUROC $= 1.00$). This is why council round \texttt{journal-r1} (\texttt{context/council/20261212-234306-journal-r1/synthesis.md}) corrected the journal's claim that EAP was uniformly weaker than ablation.
+\end{itemize}
+
+\section{Scoring a ranking: precision, recall, and F1 at known k}
+
+Let $T$ be the ground-truth set of nodes (or edges) from \texttt{edges.pkl} with size $k = |T|$, and let $P$ be the predicted set of size $|P|$. Comparing $P$ against $T$ defines true positives $TP = |P \cap T|$, false positives $FP = |P \setminus T|$, and false negatives $FN = |T \setminus P|$.
+
+\emph{Precision} is the fraction of predicted items that are true, and \emph{recall} is the fraction of true items that are found:
+\[
+\text{precision} = \frac{|P \cap T|}{|P|} = \frac{TP}{TP + FP}, \qquad \text{recall} = \frac{|P \cap T|}{|T|} = \frac{TP}{TP + FN}.
+\]
+Neither alone suffices: predicting everything gives recall $1$ and poor precision; predicting one sure item gives precision $1$ and poor recall. The \emph{F1 score} combines them via the harmonic mean (implemented in \texttt{f1} in \texttt{src/interp\_lens/circuits.py}):
+\[
+F_1 = \frac{2 \cdot \text{precision} \cdot \text{recall}}{\text{precision} + \text{recall}} = \frac{2 |P \cap T|}{|P| + |T|}.
+\]
+Notice what happens under \emph{known $k$}, when an automated ranking takes the top $k = |T|$ items so $|P| = |T| = k$:
+\[
+\text{precision} = \frac{|P \cap T|}{k} = \text{recall} = \frac{2(|P \cap T|/k)^2}{2(|P \cap T|/k)} = F_1.
+\]
+Under known $k$, precision, recall, and $F_1$ are identically equal to the hit rate in the top $k$.
+
+\textbf{Worked examples (\texttt{results/rank\_cases.json} and \texttt{results/rank\_cases\_more.json}).}
+\begin{itemize}
+\item \emph{Case 97 (scale by max, \texttt{results/rank\_cases.json}).} Ground truth has $k=6$ nodes: $\{\texttt{a0.0, m0, a2.0, a1.0, m1, m2}\}$. Under zero ablation, the top 6 by $|\text{effect}|$ are \texttt{a1.0} ($15.87556$), \texttt{m0} ($10.56086$), \texttt{m1} ($6.27780$), \texttt{m2} ($3.61923$), \texttt{a2.0} ($3.42314$), and wrong \texttt{a0.3} ($0.00007$), while true \texttt{a0.0} ($0.00003$) sits at rank 8. Thus $|P \cap T| = 5$, so $\text{precision} = \text{recall} = F_1 = 5/6 = 0.8333$. Under resample ablation, all 6 true nodes occupy ranks 1--6 (with \texttt{a0.0} at rank 6, $0.00016$, above \texttt{a0.3} at $0.00002$), giving $F_1 = 6/6 = 1.00$. The project's \texttt{single\_node\_best\_known\_k\_f1} takes $\max(0.8333, 1.00) = 1.00$, so case 97 does \emph{not} qualify under known $k$.
+\item \emph{Case 130 (clip to range, \texttt{results/rank\_cases\_more.json}).} Ground truth has $k=3$ nodes: $\{\texttt{m0, m1, m2}\}$. Zero ablation ranks \texttt{m1} ($-37.68271$) 1st, wrong \texttt{a2.1} ($-20.91149$) 2nd, and wrong \texttt{a2.3} ($-13.81318$) 3rd, putting true \texttt{m2} ($-6.52308$) at rank 4 and \texttt{m0} ($-0.03231$) at rank 7. With 1 hit in the top 3, zero known-$k$ $F_1 = 1/3 = 0.3333$. Resample ablation ranks \texttt{m1} ($-18.73915$) 1st, \texttt{m2} ($-17.85924$) 2nd, wrong \texttt{a2.1} ($-0.02754$) 3rd, wrong \texttt{a2.2} ($-0.00104$) 4th, and true \texttt{m0} ($-0.00090$) 5th, giving 2 hits in the top 3 and $F_1 = 2/3 = 0.6667$. Because $\max(0.3333, 0.6667) = 0.6667 < 1.0$, case 130 qualifies for node finding under the selection rule.
+\end{itemize}
+
+\section{Hidden k: the gap cut and the log-gap cut}
+
+When $k$ is not told to the solver (\emph{hidden $k$}), an automated method must choose a cutoff index $c \in \{1, \dots, m-1\}$ along the sorted magnitudes $v_1 \ge v_2 \ge \dots \ge v_m$ (where $v_i = |\text{score}_i|$). In \texttt{src/interp\_lens/circuits.py}, \texttt{largest\_gap\_cut} implements two simple rules:
+\begin{enumerate}
+\item \emph{Linear gap cut (\texttt{log=False}):} compute adjacent differences $g_i = v_i - v_{i+1}$ for $i = 1, \dots, m-1$, choose $c = \arg\max_i g_i$, and predict the top $c$ items.
+\item \emph{Log-gap cut (\texttt{log=True}):} set $\varepsilon = 10^{-6} \max(v_1, 10^{-12})$, transform $y_i = \ln(v_i + \varepsilon)$, compute $g^{\log}_i = y_i - y_{i+1} = \ln\left(\frac{v_i + \varepsilon}{v_{i+1} + \varepsilon}\right)$, and choose $c = \arg\max_i g^{\log}_i$.
+\end{enumerate}
+
+The linear gap cut looks for the largest \emph{absolute} drop. When a circuit has one dominant node and several moderate nodes, the drop between rank 1 and rank 2 is often larger in raw units than the drop separating the last circuit node from near-zero noise, so the linear cut stops at $n_{\text{pred}} = 1$. The log-gap cut measures the largest \emph{relative} (multiplicative ratio) drop, so a $100\times$ fall from $0.56$ to $0.0057$ beats a $2.2\times$ fall from $5.54$ to $2.52$.
+
+\textbf{Worked examples from \texttt{results/rank\_cases.json} (Figure~\ref{fig:gaps}).}
+\begin{itemize}
+\item \emph{Case 2 zero ablation ($k=5$, Figure~\ref{fig:gaps}A).} Sorted magnitudes for the top 6 nodes are:
+\[
+\texttt{a3.0}: 5.53937,\quad \texttt{m0}: 2.52001,\quad \texttt{m1}: 0.55950,\quad \texttt{m2}: 0.00570,\quad \texttt{a0.0}: 0.00011,\quad \texttt{a0.1}: 0.00001.
+\]
+The first four linear gaps are $3.01936$, $1.96051$, $0.55380$, and $0.00559$. The largest is $3.01936$ at $c=1$, so \texttt{hidden\_k\_gap} keeps only $\{\texttt{a3.0}\}$: precision $= 1.0$, recall $= 1/5 = 0.20$, $F_1 = 2(1.0 \cdot 0.20)/(1.0 + 0.20) = 0.3333$. For the log-gap cut, $\varepsilon = 10^{-6} \times 5.53937 = 5.53937 \times 10^{-6}$, giving log gaps:
+\begin{align*}
+g^{\log}_1 &= \ln(5.53937 + \varepsilon) - \ln(2.52001 + \varepsilon) = 0.78762,\\
+g^{\log}_2 &= \ln(2.52001 + \varepsilon) - \ln(0.55950 + \varepsilon) = 1.50497,\\
+g^{\log}_3 &= \ln(0.55950 + \varepsilon) - \ln(0.00570 + \varepsilon) = 4.58562,\\
+g^{\log}_4 &= \ln(0.00570 + \varepsilon) - \ln(0.00011 + \varepsilon) = 3.89958.
+\end{align*}
+The maximum is $4.58562$ at $c=3$, keeping $\{\texttt{a3.0, m0, m1}\}$: precision $= 1.0$, recall $= 3/5 = 0.60$, $F_1 = 2(0.60)/(1.60) = 0.75$. (In \texttt{results/rank\_cases.json}, \texttt{hidden\_k\_loggap} stores $n_{\text{pred}} = 3$, $F_1 = 0.75$.)
+\item \emph{Case 97 resample ablation ($k=6$).} The top six values are $24.06466$ (\texttt{m2}), $13.89377$ (\texttt{m0}), $13.68756$ (\texttt{m1}), $13.55859$ (\texttt{a1.0}), $10.04945$ (\texttt{a2.0}), and $0.00016$ (\texttt{a0.0}). Linear gap cuts at $c=1$ ($24.06 - 13.89 = 10.17$, $F_1 = 2(1/6)/(7/6) = 0.2857$). Log gap with $\varepsilon = 2.406 \times 10^{-5}$ has $g^{\log}_5 = \ln(10.04945+\varepsilon) - \ln(0.00016+\varepsilon) = 10.90774$, cleanly cutting at $c=5$ ($F_1 = 10/11 = 0.9091$).
+\end{itemize}
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=\linewidth]{coauthors/gemini/ablation_and_gap_cuts.png}
+\caption{Linear vs log gap cuts on \texttt{results/rank\_cases.json}. Left (A): on case 2 zero ablation, the linear gap cut stops after \texttt{a3.0} ($F_1=0.33$), while the log-gap cut keeps three nodes ($F_1=0.75$) and still misses \texttt{m2} and \texttt{a0.0}. Right (B): on case 21 zero ablation, the tiny $\varepsilon = 10^{-6}\max$ makes a noise-tail drop at rank 19->20 ($4.29$) exceed the real circuit boundary at rank 4->5 ($3.63$), keeping 19 of 20 nodes ($F_1=0.35$).}
+\label{fig:gaps}
+\end{figure}
+
+\subsection{Two code weaknesses found in council round journal-r1}
+
+Inspecting \texttt{src/interp\_lens/circuits.py} during council round \texttt{journal-r1} (12--13 December 2026) uncovered two edge cases in \texttt{largest\_gap\_cut} and \texttt{rank\_report}:
+\begin{enumerate}
+\item \emph{Noise-tail misfire in \texttt{largest\_gap\_cut(log=True)}.} Because $\varepsilon = 10^{-6} v_1$ sits far below typical small residual noise, any drop inside the noise tail from roughly $10^{-3} v_1$ down to $0$ produces a log jump around $\ln(10^{-3} v_1 / 10^{-6} v_1) \approx 6.9$, outscoring a true circuit boundary of $10\times$ ($\ln 10 \approx 2.3$). This happens directly in \texttt{results/rank\_cases.json}: on case 21 zero ablation ($k=4$, Figure~\ref{fig:gaps}B), the true boundary at rank 4->5 (\texttt{m1} $1.36081 \to$ \texttt{a0.3} $0.03625$) has log gap $3.625$, whereas the noise tail at rank 19->20 (\texttt{a3.2} $0.00039 \to$ \texttt{a3.1} $0.0$) has log gap $4.293$, so \texttt{hidden\_k\_loggap} keeps 19 of 20 nodes ($F_1 = 8/23 = 0.3478$). On IOI zero ablation ($k=4$), the true boundary at rank 4->5 ($28.647 \to 12.695$) has log gap $0.814$, while the tail at rank 29->30 ($0.31274 \to 0.03041$) has log gap $2.329$, keeping 29 of 30 nodes ($F_1 = 8/33 = 0.2424$). Because \texttt{study\_eligible\_hidden\_k} takes the maximum over four cuts (zero/resample $\times$ gap/log-gap), case 21 and IOI are saved by resample log-gap reaching $1.00$, yet leaving \texttt{largest\_gap\_cut(log=True)} without a noise floor distorts individual columns.
+\item \emph{Insertion-order tie breaking.} Both \texttt{largest\_gap\_cut} and \texttt{rank\_report} sort using Python's stable \texttt{sorted(keys, key=lambda k: -abs(scores[k]))}. When several components have identical magnitudes (most notably $0.0$), ties preserve the order of \texttt{node\_names} (which lists all heads \texttt{a0.0}, \texttt{a0.1}, \dots\ before all MLPs \texttt{m0}, \texttt{m1}, \dots) or \texttt{candidate\_edges}. On the 5-decimal values saved in \texttt{results/rank\_cases\_more.json}, cases 20, 82, and 113 have ties at the $k$ boundary under zero ablation, though none changed a known-$k$ verdict (\texttt{synthesis.md}).
+\end{enumerate}
+
+\section{AUROC with ties}
+
+Precision and $F_1$ depend on choosing a cutoff ($k$ or a gap). \emph{AUROC} (area under the receiver operating characteristic curve) evaluates the entire ranking without any cutoff.
+
+From first principles, let $T$ be the set of positive (true circuit) items and $N$ be the set of negative (non-circuit) items, with sizes $|T|$ and $|N|$. Pick one true item $p \in T$ and one non-circuit item $q \in N$ uniformly at random (there are $|T|\cdot |N|$ such pairs). The AUROC is the probability that the true item has a strictly larger score magnitude than the non-circuit item, counting exact ties as half a win:
+\begin{equation}
+\text{AUROC} = \frac{1}{|T|\,|N|} \sum_{p \in T} \sum_{q \in N} \Big( \mathbf{1}\big[|s_p| > |s_q|\big] + \frac{1}{2}\,\mathbf{1}\big[|s_p| = |s_q|\big] \Big).
+\label{eq:auroc}
+\end{equation}
+This equals the normalized Mann-Whitney $U$ statistic. Geometrically, as a threshold sweeps from $+\infty$ down to $0$, the ROC curve plots true positive rate $TP/|T|$ against false positive rate $FP/|N|$; a strict ordering moves the curve in axis-aligned steps (vertical for a true item, horizontal for a wrong item), while a group of tied positives and negatives traces a diagonal segment across their shared box, whose area equals the $\frac{1}{2}$ midpoint credit in Equation~\eqref{eq:auroc}. Perfect separation gives $\text{AUROC} = 1.0$, random or completely tied scores give $0.5$, and placing every wrong node ahead of every true node gives $0.0$.
+
+\textbf{Worked examples (\texttt{results/rank\_cases.json} and \texttt{results/rank\_cases\_more.json}).}
+\begin{enumerate}
+\item \emph{No ties: case 2 resample ablation (\texttt{results/rank\_cases.json}).} Case 2 has $4\times 4$ heads plus $4$ MLPs $= 20$ components: $|T| = 5$ true nodes and $|N| = 15$ non-circuit nodes, giving $5 \times 15 = 75$ pairs. The true nodes rank 1 (\texttt{a3.0}, $21.57897$), 2 (\texttt{m0}, $0.00161$), 4 (\texttt{m2}, $0.00040$), 5 (\texttt{a0.0}, $0.00033$), and 6 (\texttt{m1}, $0.00031$). Only one non-circuit node, \texttt{m3} ($0.00053$ at rank 3), outranks any true node: it beats \texttt{m2}, \texttt{a0.0}, and \texttt{m1} (3 pairs lost). Thus $75 - 3 = 72$ pairs are won, and $\text{AUROC} = 72/75 = 0.96$.
+\item \emph{Exact ties: case 20 EAP nodes and edges (\texttt{results/rank\_cases\_more.json}).} Case 20 has $2 \times 4$ heads and $2$ MLPs ($10$ nodes, $|T|=1$ true node \texttt{m0}, $|N|=9$ wrong nodes) and $54$ candidate edges ($|T_E|=1$ true edge \texttt{embed->m0}, $|N_E|=53$ wrong edges). Under EAP, every node and edge scores exactly $0.0$:
+\[
+\text{AUROC}_{\text{nodes}} = \frac{9 \times 0.5}{1 \times 9} = 0.50, \qquad \text{AUROC}_{\text{edges}} = \frac{53 \times 0.5}{1 \times 53} = 0.50.
+\]
+Notice how insertion-order tie breaking interacts with this: in \texttt{eap\_nodes}, \texttt{m0} lands at rank 9 of 10 (after \texttt{a0.0}--\texttt{a1.3}), so known-$k$ precision at $k=1$ picks \texttt{a0.0} and gets $F_1 = 0.0$, even though AUROC properly gives $0.50$ credit for the 9 ties.
+\item \emph{Full-precision calculation vs rounded JSON display.} In \texttt{scripts/rank\_cases.py}, \texttt{rank\_report} computes \texttt{auroc} on unrounded float64/float32 scores before saving \texttt{zero\_scores} rounded to 5 decimals. On case 20 zero ablation, the saved JSON displays \texttt{m0: -0.0} and nine \texttt{0.0}s (which would give $0.50$ if recomputed from the rounded strings), whereas the stored \texttt{auroc} is $1.0$ because the tiny unrounded magnitude of \texttt{m0} exceeded zero. Readers checking AUROC by hand from the JSON must keep that 5-decimal rounding in mind.
+\end{enumerate}
+
+\section{How tracr compiles RASP into heads and MLPs}
+
+\emph{RASP} (Restricted Access Sequence Processing) is a small language for computations over sequences of length $T$. A RASP program manipulates sequence variables called \emph{s-ops} (one value per token position) and boolean attention matrices called \emph{selectors}. \texttt{tracr} compiles a RASP program directly into transformer weights with no layer normalization by assigning each s-op to an orthogonal subspace of the residual stream. The residual stream becomes a structured blackboard: early components write s-ops into their own subspaces, and later components read from those subspaces via projections $W_Q, W_K, W_V, W_{\text{in}}$ without interfering with unrelated subspaces. InterpBench then trains a new transformer via SIIT so that the same layer/head/MLP coordinates implement the same RASP operations (\texttt{scripts/export\_tracr.py}, \texttt{docs/rubric.md}).
+
+The four RASP primitives used across InterpBench map onto transformer components as follows:
+\begin{itemize}
+\item \texttt{Select(keys, queries, predicate)} evaluates $\text{predicate}(q_i, k_j) \in \{\text{True}, \text{False}\}$ for every query position $i$ and key position $j$. It builds the target attention pattern passed to an aggregate operation.
+\item \texttt{Aggregate(selector, values, default)} averages the values at all positions $j$ selected for query $i$ (or copies the single value when one position is selected). \texttt{tracr} compiles \texttt{Select} + \texttt{Aggregate} into a single attention head: $W_Q$ and $W_K$ encode the predicate in the pre-softmax dot product with large scale so selected keys get equal positive weight and unselected keys get near-zero weight; when no key is selected, attention falls back to \texttt{BOS} (position 0), whose value vector carries the \texttt{default} value. $W_V$ and $W_O$ read the \texttt{values} subspace and write to a new output subspace.
+\item \texttt{Map} and \texttt{SequenceMap} apply an elementwise function at each position independently. \texttt{tracr} compiles them into a two-layer MLP (\texttt{W\_in}, activation, \texttt{W\_out}) that reads the input s-op subspaces and writes the output s-op subspace.
+\item \texttt{SelectorWidth(selector)} counts how many key positions $j$ satisfy the selector for each query position $i$. Because softmax attention always normalizes its weights to sum to $1$, an attention head cannot directly output an unnormalized sum of $1$s. Instead, \texttt{tracr} compiles \texttt{SelectorWidth} into an attention head plus the MLP immediately after it (\texttt{docs/rubric.md}):
+\begin{enumerate}
+\item The attention head attends equally to \texttt{BOS} (position 0) and to each of the $c_i$ selected positions (for a selector over non-\texttt{BOS} tokens). Because there are $c_i + 1$ attended positions with equal pre-softmax logits, the normalized attention weight placed on \texttt{BOS} is $\frac{1}{c_i + 1}$. Reading a unit marker for \texttt{BOS} in $W_V$ causes the head's output to encode $u_i = \frac{1}{c_i + 1}$ (\texttt{docs/rubric.md}).
+\item The following MLP reads $u_i = \frac{1}{c_i + 1}$ and applies the nonlinear map $u \mapsto \frac{1}{u} - 1 = c_i$ over the finite set of possible integer counts $\{0, 1, \dots, T-1\}$.
+\end{enumerate}
+\end{itemize}
+
+\textbf{Worked program traces from \texttt{docs/rubric.md}.}
+\begin{itemize}
+\item \emph{Case 2 (\texttt{reverse}, $4\times 4$, bidirectional, 5 nodes).} Program: \texttt{length = SelectorWidth(Select(tokens, tokens, TRUE))}, \texttt{opp\_idx = length - indices}, \texttt{opp\_idx - 1}, then \texttt{Aggregate(Select(indices, opp\_idx - 1, EQ), tokens)}. Here \texttt{a0.0} is the attention half of \texttt{length} (attending to all positions and \texttt{BOS}), \texttt{m0} is the MLP half converting $1/(n+1)$ into $n$, \texttt{m1} computes $n - i$, \texttt{m2} subtracts $1$ to get $n - i - 1$, and \texttt{a3.0} copies the token at position $n - 1 - i$.
+\item \emph{Case 97 (\texttt{scale by max}, $3\times 4$, bidirectional, 6 nodes).} \texttt{a0.0} and \texttt{m0} compute \texttt{length} (and \texttt{m0} adds tiny position tie-breakers $u = \text{tokens} + 10^{-14}\cdot\text{indices}$); \texttt{a1.0} and \texttt{m1} form a second \texttt{SelectorWidth} counting how many positions have $u_j \le u_i$ (\texttt{leq\_count}); \texttt{a2.0} matches \texttt{leq\_count == length} to copy the maximum token to every position; \texttt{m2} divides each token by that maximum.
+\item \emph{Case 4 (\texttt{pair balance}, $2\times 4$, causal, 4 nodes).} \texttt{m0} creates boolean flags for \texttt{"("} and \texttt{")"}; \texttt{a1.0} and \texttt{a1.1} are causal \texttt{Aggregate} heads averaging those flags over $0 \dots i$ to get running fractions; \texttt{m1} subtracts them.
+\item \emph{Case 21 (\texttt{unique tokens}, $4\times 4$, causal, 4 scored nodes) and Case 13 (\texttt{trend}).} Case 21 uses \texttt{m0} for $(\text{token}, \text{index})$, \texttt{a1.0} + \texttt{m1} as a causal \texttt{SelectorWidth} counting prior occurrences of the same token, \texttt{m2} to mark first occurrences ($\text{count} == 1$), and \texttt{a3.0} to copy the token. Notably, \texttt{21/edges.pkl} omits \texttt{a1.0}, leaving a gap between \texttt{m0} and \texttt{m1} (\texttt{docs/rubric.md}). On Case 13, a mismatch discovered on 6 December 2026 (\texttt{scripts/check\_case.py} showed $0.873$ agreement at shifted position $i-1$) was traced on 7 December to a September 2024 InterpBench commit (\texttt{bceb41a}) that changed the program after weights were uploaded in June 2024 (\texttt{8c785c4}); re-exporting at \texttt{8c785c4} put \texttt{shift\_by(1)} at \texttt{a0.0}, \texttt{shift\_by(-1)} at \texttt{a0.1}, comparisons at \texttt{m0}, and combining at \texttt{m1}, raising accuracy from $0.132$ to $1.000$ (\texttt{results/rank\_cases.json}).
+\end{itemize}
+
+\section{Why a fixed input length hides a length sub-circuit from ablation}
+
+On 7 December 2026, ranking 76 newly exported \texttt{tracr} cases (\texttt{results/rank\_cases\_more.json}, job 119015) found 6 cases that qualified under known-$k$ node finding (best single-node ablation $F_1 < 1.0$): cases 25 ($0.75$), 58 ($0.75$), 103 ($0.75$), 111 ($0.80$), 113 ($0.90$), and 130 ($0.67$). On 12 December 2026, while writing \texttt{docs/journal/journal.tex}, the lead discovered a structural confound in \texttt{scripts/export\_tracr.py} (line 177):
+\begin{verbatim}
+sample = np.random.choice(vals, size=max_len - 1).tolist()
+\end{verbatim}
+Although the stub base class defines \texttt{get\_min\_seq\_len() = 4}, the exporter never calls it. Every clean input (seed 42) and every corrupt input (seed 43) has exact length \texttt{max\_len} $= 10$ (`BOS` plus 9 tokens) across all 14 locally cached exports (\texttt{docs/journal/journal.tex}, ch.~12).
+
+\subsection{Why resample ablation is near zero by construction}
+
+Suppose a sub-circuit node $u$ computes a function solely of sequence length $T$ or fixed token positions $i \in \{1, \dots, 9\}$, such as \texttt{length}, \texttt{SelectorWidth(Select(indices, indices, TRUE))}, or a parity/half-sequence mask. On any two inputs $x^{\text{clean}}$ and $x^{\text{corrupt}}$ of the exact same length $T = 10$,
+\[
+\text{out}_u(x^{\text{corrupt}}) = \text{out}_u(x^{\text{clean}}) = \text{const}(T=10) \quad \text{(up to small SIIT approximation differences)}.
+\]
+When resample ablation replaces $\text{out}_u(x^{\text{clean}})$ with $\text{out}_u(x^{\text{corrupt}})$, the residual stream does not move:
+\[
+\Delta_u = \text{out}_u(x^{\text{corrupt}}) - \text{out}_u(x^{\text{clean}}) \approx 0 \implies M(\text{resample } u) - M(\text{clean}) \approx 0.
+\]
+The node is not hard to find because of circuit redundancy; the fixed-length dataset makes it invisible to resample ablation by construction.
+
+\subsection{Separating the 6 qualifying cases (12--13 December 2026)}
+
+Checking exported \texttt{node\_roles} and \texttt{results/rank\_cases\_more.json} during council round \texttt{journal-r1} (\texttt{context/council/20261212-234306-journal-r1/synthesis.md}, Figure~\ref{fig:eap}A) separated the 6 qualifying cases into three distinct mechanisms:
+\begin{enumerate}
+\item \emph{Fixed-length resample misses ($10^{-5}$ to $10^{-3}$ effects).} In four cases, the missed nodes under resample ablation compute only \texttt{length} or position: case 25 (\texttt{a0.1}, \texttt{length}, $-0.0$, rank 9), case 58 (\texttt{a0.0} at rank 11 with $0.00020$, and \texttt{m1} at rank 12 with $0.00015$), case 103 (\texttt{m0}, $-0.00056$, rank 6, behind wrong \texttt{a0.3} at $-0.01611$; \texttt{a0.0} is \texttt{SelectorWidth(Select(indices, indices, TRUE))}), and case 111 (\texttt{m0} at $-0.00003$, rank 9, and \texttt{m1} at $-0.00009$, rank 7, behind wrong \texttt{a0.1} at $-0.00045$). Fixed length does \emph{not} automatically force every length case to fail: on cases 45, 67, 71, and 82, \texttt{a0.0} is also a \texttt{length} head yet resample ablation still hits known-$k$ $F_1 = 1.00$ because the non-circuit nodes have even smaller SIIT noise.
+\item \emph{Why zero ablation misses differ.} Fixed length does \emph{not} explain why zero ablation misses \texttt{a0.0} on cases 58 ($+0.00025$, rank 12) and 103 ($-0.0$, rank 10), because zeroing replaces the length-10 vector with $0$, whereas resampling replaces it with an equal length-10 vector. Why the trained model barely reacts to zeroing \texttt{a0.0} on those cases is unverified; one hypothesis is that the downstream MLP or bias absorbs a constant-like signal.
+\item \emph{True non-circuit interference under zero ablation.} On cases 25, 111, and 130, zero ablation is genuinely misled by large non-circuit effects: on 25, wrong \texttt{a0.2} ($-70.662$) beats true \texttt{m1} ($-48.506$); on 111, wrong \texttt{a0.2} ($-6.359$) beats true \texttt{a2.0} ($-3.161$), \texttt{m1} ($-1.725$), and \texttt{m2} ($-0.793$); on 130, wrong \texttt{a2.1} ($-20.911$) and \texttt{a2.3} ($-13.813$) beat true \texttt{m2} ($-6.523$) and \texttt{m0} ($-0.032$).
+\item \emph{Uniform-sampling branch starvation on case 113.} Case 113 (``invert if sorted'', $7\times 4$, $k=10$) has one dominant node \texttt{a6.0} ($-3.008$ zero, $-14.223$ resample), while its other 9 true nodes sit between $10^{-5}$ and $0.004$. As noted in \texttt{docs/results.md} and confirmed in council round \texttt{journal-r1}, this comes from uniform random 9-token sequences almost never being ascending sorted, leaving the conditional inversion branch inactive across $n=200$ inputs, not from fixed length.
+\end{enumerate}
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=\linewidth]{coauthors/gemini/fixed_length_and_eap.png}
+\caption{Failure modes and EAP comparison across \texttt{results/rank\_cases.json} and \texttt{results/rank\_cases\_more.json}. Left (A): case 58 resample misses true \texttt{a0.0} and \texttt{m1} in the length-10 noise floor ($10^{-4}$), whereas case 130 zero ablation suffers large non-circuit interference (\texttt{a2.1} at $20.91$). Right (B): known-$k$ node $F_1$ of best single-node ablation against EAP; EAP reaches $1.00$ on case 130 where both ablations stay below $1.00$.}
+\label{fig:eap}
+\end{figure}
+
+%% =====================================================================
+\chapter{Study design and statistics from first principles}
+\noindent\textit{Written by gemini. Date: 15 December 2026.}
+
+No human study sessions have been run as of 15 December 2026; ethics approval from an institutional review board (IRB), or a written exempt determination, is required before any session, including the 4-person pilot (\texttt{docs/study.md}). This chapter derives each statistical component specified in \texttt{docs/study.md} and \texttt{docs/rubric.md}, illustrates each formula with numerical examples marked as synthetic, and records the open inconsistencies between the protocol draft and the current task choice.
+
+\section{Pre-registration, within-subject crossover, and the Williams Latin square}
+
+\emph{Pre-registration} means committing the hypotheses, tasks, exclusions, and analysis equations to a timestamped public record (such as OSF) before collecting data, so researchers cannot pick favorable tests after seeing outcomes. Any later protocol change must be logged as a dated deviation (\texttt{docs/study.md}).
+
+The study uses a \emph{within-subject crossover} design: each participant completes four tasks, two with the web interface (UI) and two with a Jupyter notebook that calls the same \texttt{interp\_lens.engine.Engine} via four helpers (\texttt{run}, \texttt{macro}, \texttt{head}, \texttt{plot\_pattern}). Because every participant is measured under both tools, participant-to-participant differences in baseline coding speed and transformer familiarity cancel out of the UI-vs-notebook comparison.
+
+Testing the same person on four tasks introduces two order confounds: \emph{position/practice effects} (participants get faster by task 4) and \emph{carry-over effects} (doing task $A$ immediately before task $B$ teaches a motif that helps on $B$). A standard $4 \times 4$ Latin square puts each task once in each row and once in each position column, balancing position effects. A \emph{Williams Latin square} goes one step further: across the four rows, every ordered pair of distinct tasks $(T_a \to T_b)$ appears as adjacent steps \emph{exactly once}, balancing first-order carry-over.
+
+In \texttt{docs/study.md}, the four task sequences are:
+\begin{center}
+\begin{tabular}{@{}lcccc@{}}
+\toprule
+Row & Position 1 & Position 2 & Position 3 & Position 4 \\
+\midrule
+R1 & T1 & T2 & T4 & T3 \\
+R2 & T2 & T3 & T1 & T4 \\
+R3 & T3 & T4 & T2 & T1 \\
+R4 & T4 & T1 & T3 & T2 \\
+\bottomrule
+\end{tabular}
+\end{center}
+We can verify the Williams property directly by listing all $4 \times 3 = 12$ consecutive transitions:
+\begin{itemize}
+\item R1: $\text{T1}\to\text{T2}$, $\text{T2}\to\text{T4}$, $\text{T4}\to\text{T3}$.
+\item R2: $\text{T2}\to\text{T3}$, $\text{T3}\to\text{T1}$, $\text{T1}\to\text{T4}$.
+\item R3: $\text{T3}\to\text{T4}$, $\text{T4}\to\text{T2}$, $\text{T2}\to\text{T1}$.
+\item R4: $\text{T4}\to\text{T1}$, $\text{T1}\to\text{T3}$, $\text{T3}\to\text{T2}$.
+\end{itemize}
+Every one of the $4 \times 3 = 12$ ordered pairs $(T_a, T_b)$ with $a \ne b$ appears once. Crossing the 4 rows with two condition orders, order $U$ (UI at positions 1--2, notebook at 3--4) and order $N$ (notebook at 1--2, UI at 3--4), yields 8 sequences (\texttt{R1U}, \texttt{R1N}, \dots, \texttt{R4N}). Each task is paired with each condition in 4 of the 8 sequences, and pre-generated random blocks of 8 keep assignment balanced at $n = 16$ (2 per sequence), $n = 24$ (3 per sequence), or $n = 32$ (4 per sequence).
+
+\section{Mixed-effects model on log time}
+
+Task completion times $t_{ij} > 0$ (for participant $i$, task position $j \in \{1,2,3,4\}$, capped at 25 minutes) are right-skewed and naturally transform multiplicatively: a tool that makes everyone 20\% faster multiplies times by $0.80$, which is an additive shift on the natural log scale ($\ln(0.80\, t) = \ln t + \ln 0.80$).
+
+Because the four observations from one participant are correlated, and the same four tasks vary in baseline difficulty, \texttt{docs/study.md} specifies a \emph{linear mixed-effects model} on $y_{ij} = \ln(t_{ij})$:
+\begin{equation}
+\ln(t_{ij}) = \beta_0 + \beta_{\text{cond}}\, \mathbf{1}[\text{UI}_{ij}] + \sum_{p=2}^{4} \gamma_p\, \mathbf{1}[\text{pos}_{ij} = p] + u_i + v_{\text{task}(i,j)} + \varepsilon_{ij},
+\label{eq:mixed}
+\end{equation}
+where $\beta_0$ is the baseline log time (notebook at position 1), $\beta_{\text{cond}}$ is the fixed effect of UI vs notebook, $\gamma_2, \gamma_3, \gamma_4$ adjust for practice across positions 2--4, $u_i \sim \mathcal{N}(0, \sigma_u^2)$ is a random intercept per participant, $v_{\text{task}} \sim \mathcal{N}(0, \sigma_v^2)$ is a random intercept per task, and $\varepsilon_{ij} \sim \mathcal{N}(0, \sigma_\varepsilon^2)$ is the within-participant residual error.
+
+Exponentiating the condition coefficient converts the additive log-scale estimate back to a \emph{ratio of geometric mean times}:
+\[
+\frac{\text{GM}(t_{\text{UI}})}{\text{GM}(t_{\text{notebook}})} = \exp(\hat{\beta}_{\text{cond}}), \qquad 95\%\text{ CI} = \Big[\exp(\hat{\beta}_{\text{cond}} - z_{0.975}\,\text{SE}),\; \exp(\hat{\beta}_{\text{cond}} + z_{0.975}\,\text{SE})\Big].
+\]
+For example (synthetic numbers to illustrate the formula, since no human data exists), if participants take a geometric mean of $15.0$\,min with the notebook and $12.0$\,min with the UI, then $\hat{\beta}_{\text{cond}} = \ln(12/15) = \ln(0.80) = -0.2231$. If $\text{SE}(\hat{\beta}_{\text{cond}}) = 0.080$, the 95\% CI on the log scale is $-0.2231 \pm 1.96 \times 0.080 = [-0.3799, -0.0663]$, giving a geometric mean ratio of $0.80$ ($95\%\text{ CI } [0.684, 0.936]$). Hypothesis H1 tests one-sided whether UI time is strictly smaller than notebook time ($H_0: \beta_{\text{cond}} \ge 0$ vs $H_1: \beta_{\text{cond}} < 0$).
+
+\section{Non-inferiority margin}
+
+Being faster is useless if accuracy collapses. To verify that UI accuracy is not meaningfully worse than notebook accuracy, \texttt{docs/study.md} specifies a \emph{non-inferiority test} on $F_1$ (using the same mixed-model structure as Equation~\eqref{eq:mixed}) with margin $m = 0.10$.
+
+Unlike a standard superiority test ($H_0: \Delta = 0$), a non-inferiority test reverses the burden of proof onto the margin $-m$:
+\[
+H_0: \Delta_{F_1} \le -0.10 \quad (\text{UI is inferior by at least } 0.10) \qquad \text{vs} \qquad H_1: \Delta_{F_1} > -0.10 \quad (\text{UI is non-inferior}),
+\]
+where $\Delta_{F_1} = \mu_{\text{UI}} - \mu_{\text{notebook}}$. Rejecting $H_0$ at one-sided significance level $\alpha = 0.05$ is equivalent to checking that the lower bound of a two-sided $90\%$ confidence interval for $\Delta_{F_1}$ lies strictly above $-0.10$ (illustrated in Figure~\ref{fig:stats}B). For example, if $\hat{\Delta}_{F_1} = -0.02$ with $\text{SE} = 0.0304$, the $90\%$ CI is $-0.02 \pm 1.645 \times 0.0304 = [-0.070, +0.030]$; because $-0.070 > -0.10$, non-inferiority passes. If $\hat{\Delta}_{F_1} = -0.06$ with $\text{SE} = 0.0365$, the $90\%$ CI is $[-0.120, 0.000]$; because $-0.120 < -0.10$, the result is inconclusive and fails non-inferiority.
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=\linewidth]{coauthors/gemini/study_design_stats.png}
+\caption{Study statistical plan from \texttt{docs/study.md}. Left (A): required sample size $n$ for 80\% power to detect a 20\% time reduction ($\delta = \ln 0.80 = -0.2231$, one-sided $\alpha = 0.05$) as a function of the within-subject contrast SD, overlaid with the two bounds in \texttt{docs/study.md} ($16$--$24$ in ethics vs $16$--$32$ in analysis). Right (B): non-inferiority decision rule for UI minus notebook $F_1$ against margin $-0.10$.}
+\label{fig:stats}
+\end{figure}
+
+\section{Statistical power and sample size}
+
+The \emph{power} of a statistical test is $1 - \beta = \mathbb{P}(\text{reject } H_0 \mid H_1 \text{ is true})$, the probability of detecting a real effect of target size $\delta$. In \texttt{docs/study.md}, the target effect is a 20\% speedup ($\delta = |\ln 0.80| = 0.2231$), at one-sided $\alpha = 0.05$ ($z_{0.95} = 1.6449$) and target power $80\%$ ($z_{0.80} = 0.8416$).
+
+In the balanced crossover, each participant $i$ yields two UI tasks and two notebook tasks. Because tasks are balanced across conditions in the Williams square, the participant-level log-time contrast $\bar{y}_{i,\text{UI}} - \bar{y}_{i,\text{notebook}}$ cancels $u_i$ and has variance $\sigma_{\text{diff}}^2 = \frac{\sigma_\varepsilon^2}{2} + \frac{\sigma_\varepsilon^2}{2} = \sigma_\varepsilon^2$ (ignoring minor task-pair imbalance). For $n$ participants, $\text{SE}(\hat{\beta}_{\text{cond}}) \approx \sigma_{\text{diff}} / \sqrt{n}$, so the approximate sample size required is:
+\begin{equation}
+n \approx \left(\frac{(z_{1-\alpha} + z_{1-\beta})\,\sigma_{\text{diff}}}{\delta}\right)^2 = \left(\frac{(1.6449 + 0.8416)\,\sigma_{\text{diff}}}{0.22314}\right)^2 \approx 124.16\,\sigma_{\text{diff}}^2.
+\label{eq:power}
+\end{equation}
+Because no prior data sets $\sigma_{\text{diff}}$, \texttt{docs/study.md} uses a 4-person pilot (excluded from the main sample) to estimate the within-subject SD of $\log(\text{time})$ and then picks $n$ within pre-specified recruiting caps (Figure~\ref{fig:stats}A):
+\begin{itemize}
+\item At $\sigma_{\text{diff}} = 0.35$ (log-time SD $\approx 35\%$), Equation~\eqref{eq:power} gives $n = 15.21 \to 16$ participants (2 per Williams sequence).
+\item At $\sigma_{\text{diff}} = 0.44$, $n = 24.04 \to 24$ participants (3 per sequence).
+\item At $\sigma_{\text{diff}} = 0.50$, $n = 31.04 \to 32$ participants (4 per sequence).
+\end{itemize}
+Notice the unresolved discrepancy found in \texttt{docs/study.md}: the analysis section bounds $n$ to $16$--$32$, whereas the participants/ethics section and counterbalancing section write $16$--$24$.
+
+\section{Linearly weighted Cohen's kappa and the participant bootstrap interval}
+
+When the main task switched to \emph{role naming} on 6 December 2026 (\texttt{docs/rubric.md}), two raters blind to condition began scoring each participant's free-text description per node on a three-level ordered scale: $0$ (wrong), $1$ (partly right), or $2$ (right). To measure inter-rater agreement beyond chance while accounting for how far apart two scores are, \texttt{docs/rubric.md} specifies \emph{linearly weighted Cohen's kappa} ($\kappa_w$).
+
+\subsection{Definition and worked example}
+
+Let $p_{ab}$ be the observed proportion of items given score $a \in \{0,1,2\}$ by rater 1 and score $b \in \{0,1,2\}$ by rater 2, with row marginals $r_a = \sum_b p_{ab}$ and column marginals $c_b = \sum_a p_{ab}$. Under independent chance guessing with the same marginal distributions, cell $(a,b)$ occurs with probability $e_{ab} = r_a c_b$. For $K = 3$ ordered categories, the linear disagreement weight is:
+\[
+w_{ab} = \frac{|a - b|}{K - 1} = \frac{|a - b|}{2} \in \{0,\; 0.5,\; 1.0\}.
+\]
+An exact match has weight $0$, an adjacent disagreement ($0$ vs $1$, or $1$ vs $2$) has weight $0.5$, and an opposite-end disagreement ($0$ vs $2$) has weight $1.0$, counting twice as much as an adjacent one. The observed weighted disagreement $D_o$, chance weighted disagreement $D_e$, and linearly weighted kappa $\kappa_w$ are:
+\[
+D_o = \sum_{a=0}^2 \sum_{b=0}^2 w_{ab}\, p_{ab}, \qquad D_e = \sum_{a=0}^2 \sum_{b=0}^2 w_{ab}\, r_a c_b, \qquad \kappa_w = 1 - \frac{D_o}{D_e}.
+\]
+Perfect agreement gives $D_o = 0$ and $\kappa_w = 1.0$; chance agreement gives $D_o = D_e$ and $\kappa_w = 0.0$.
+
+\emph{Synthetic worked example} (since no human role descriptions exist yet). Suppose two raters score $N = 40$ node-role descriptions and produce the count table:
+\begin{center}
+\begin{tabular}{@{}lccc|c@{}}
+\toprule
+Rater 1 $\backslash$ Rater 2 & 0 & 1 & 2 & Row total ($r_a$) \\
+\midrule
+0 (wrong)  & 10 & 2  & 1  & 13 ($0.325$) \\
+1 (partly) & 1  & 10 & 2  & 13 ($0.325$) \\
+2 (right)  & 0  & 1  & 13 & 14 ($0.350$) \\
+\midrule
+Col total ($c_b$) & 11 ($0.275$) & 13 ($0.325$) & 16 ($0.400$) & 40 ($1.000$) \\
+\bottomrule
+\end{tabular}
+\end{center}
+Exact agreement is $(10 + 10 + 13)/40 = 33/40 = 0.825$ ($82.5\%$). For weighted disagreement: 6 items differ by 1 ($2 + 1 + 2 + 1$, weight $0.5$) and 1 item differs by 2 (cell $(0,2)$, weight $1.0$), so
+\[
+D_o = \frac{6 \times 0.5 + 1 \times 1.0}{40} = \frac{4}{40} = 0.100.
+\]
+Using the marginals $r = (0.325, 0.325, 0.350)$ and $c = (0.275, 0.325, 0.400)$, summing $w_{ab}\, r_a c_b$ over the six off-diagonal cells gives:
+\begin{align*}
+D_e &= 0.5\big(0.325\cdot 0.325 + 0.325\cdot 0.275 + 0.325\cdot 0.400 + 0.350\cdot 0.325\big) + 1.0\big(0.325\cdot 0.400 + 0.350\cdot 0.275\big)\\
+&= 0.5(0.43875) + (0.13000 + 0.09625) = 0.219375 + 0.22625 = 0.445625.
+\end{align*}
+Therefore $\kappa_w = 1 - 0.100 / 0.445625 = 0.7756$.
+
+\subsection{Why the 95\% confidence interval bootstraps over participants}
+
+In the role-naming design (\texttt{docs/rubric.md}), each participant writes descriptions for 4 cases: case 2 (5 nodes), case 97 (6 nodes), case 21 (4 scored nodes), and case 4 (4 nodes), producing 19 scored items per participant. Because a single participant's writing style affects all 19 of their descriptions, those 19 rater pairs are not statistically independent. Resampling individual items with replacement would underestimate the variance and make the confidence interval too narrow.
+
+Instead, \texttt{docs/rubric.md} specifies a \emph{cluster bootstrap over participants}:
+\begin{enumerate}
+\item From the $n$ participants in the study, draw $n$ participants uniformly with replacement (keeping all 19 scored items for each sampled participant).
+\item Compute $\kappa_w^*$ on that resampled collection of items.
+\item Repeat $B$ times (for example $B = 2000$ or $10000$) and take the $2.5$th and $97.5$th percentiles of the sorted $\kappa_w^*$ distribution as the $95\%$ confidence interval.
+\end{enumerate}
+After computing $\kappa_w$ on initial rater scores, the two raters meet to resolve disagreements into final scores for the main analysis, keeping the initial scores for reliability reporting; if main-study $\kappa_w < 0.6$, \texttt{docs/rubric.md} requires reporting it without modifying the rubric post hoc.
+
+\section{Dated status, open gaps, and unresolved contradictions (as of 15 December 2026)}
+
+\textbf{Date: 15 December 2026.} Combining the repository files, \texttt{docs/journal/journal.tex}, and council round \texttt{journal-r1} (\texttt{context/council/20261212-234306-journal-r1/synthesis.md}), Table~\ref{tab:status-dec15} records what is verified, what is confounded or broken in the current draft, and what remains unrun. Note that \texttt{.bridge/STATUS.md} is absent from this repository snapshot; references to its test count and next-step list come via \texttt{docs/journal/journal.tex}.
+
+\begin{longtable}{@{}p{0.25\linewidth}p{0.19\linewidth}>{\raggedright\arraybackslash}p{0.50\linewidth}@{}}
+\toprule
+Project component & Status (15 Dec) & Evidence and specific gap \\
+\midrule
+Transformer, engine, logging, server & Verified & Batched scales match Hugging Face forward hooks to $10^{-4}$; EAP matches finite differences; 26 test functions / 32 items pass (\texttt{tests/}, \texttt{docs/journal/journal.tex}). \texttt{README.md} still lists the 5 December count of 18 tests. \\
+IOI padding and warm-up verdict & Verified & Exact length-24 peak ($1.000$ vs $\le 0.317$ in \texttt{results/pad\_sweep.json}); $>2\times$ margin over rank 5 in \texttt{results/pilot\_ioi.json}. \\
+Case 13 fix and 82-case loader check & Verified & Re-export at \texttt{8c785c4} gives $1.000$ accuracy (\texttt{results/rank\_cases.json}); 76 new cases load at $1.000$ accuracy (\texttt{results/rank\_cases\_more.json}). Cases 124 and 129 failed export; case 39 used uniform inputs instead of its own sampler ($0.965$ RASP match). \\
+Qualifying node-finding set (25, 58, 103, 111, 113, 130) & Confounded & Fixed length 10 in \texttt{scripts/export\_tracr.py} forces resample misses on 25, 58, 103, 111; uniform sampling starves the sorted branch of 113; selection rule lacks margin and multi-seed checks. \\
+\texttt{largest\_gap\_cut(log=True)} and tie handling & Code weakness & Noise-tail drops dominate $\varepsilon = 10^{-6}\max$ (keeping 19/20 nodes on case 21 zero and 29/30 on IOI zero); ties break by insertion order (\texttt{src/interp\_lens/circuits.py}). \\
+Pre-registration draft (\texttt{docs/study.md}) & Internally inconsistent & Main task switched to role naming, yet \texttt{measures}, \texttt{analysis}, and \texttt{pilot} still specify node $F_1$ and a $0.1$ non-inferiority test on $F_1$ with no statistical test or margin for $0/1/2$ role scores; warm-up is a 2-layer model in \texttt{exclusions} vs IOI ($6\times 4$) in \texttt{hidden-k}; sample size is $16$--$24$ in \texttt{participants} vs $16$--$32$ in \texttt{analysis}; case 21 omits \texttt{a1.0} (\texttt{docs/rubric.md}). \\
+Human sessions, ACDC, LLM agent, export scripts & Not done & No IRB approval or human data; no ACDC or local LLM agent runs; no notebook logging helpers; no blinded CSV rater export script (\texttt{docs/study.md}, \texttt{docs/results.md}, \texttt{docs/rubric.md}). \\
+\bottomrule
+\caption{Verified status and open gaps across \texttt{interp-lens} as of 15 December 2026.}
+\label{tab:status-dec15}
+\end{longtable}
+
+Before pre-registering or submitting to IRB, four concrete decisions and fixes wait on the lead:
+\begin{enumerate}
+\item Re-export candidate \texttt{tracr} cases with InterpBench's native variable-length or case-specific samplers (including sorted inputs for case 113 and native sampling for case 39) across multiple seeds to settle whether 4 genuinely hard node-finding cases exist, or keep role naming as the main task.
+\item Reconcile every section of \texttt{docs/study.md} with the chosen main task (outcome measure, non-inferiority margin and analysis for $0/1/2$ role scores if role naming is kept, warm-up model, single sample-size bound), and decide whether to replace incomplete case 21 with fixed case 13.
+\item Add a noise floor to \texttt{largest\_gap\_cut(log=True)} and make tie handling explicit in \texttt{src/interp\_lens/circuits.py}.
+\item Implement the blinded CSV export script (stripping the two worked example rows in \texttt{docs/rubric\_sheet.csv}), the logging notebook helpers, ACDC, and the local language-model agent baseline.
+\end{enumerate}
