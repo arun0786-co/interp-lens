@@ -117,6 +117,6 @@ the InterpBench ioi model only works when inputs are left-padded with
 
 ## status
 
-tool works on cpu for gpt-2 small and InterpBench ioi; 18 tests pass; pilot run
+tool works on cpu for gpt-2 small and InterpBench ioi; 32 tests pass (2026-12-13); pilot run
 (n=100 prompts). no human data has been collected and none should be until there
 is irb approval. see `docs/results.md` for numbers and `docs/plan.md` for next steps.
