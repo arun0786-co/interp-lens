@@ -115,6 +115,14 @@ the InterpBench ioi case 42 MB.
 the InterpBench ioi model only works when inputs are left-padded with
 `<|endoftext|>` to 24 tokens; the loader does this (see docs/results.md).
 
+## open problems
+
+anyone is welcome to pick these up.
+
+- the human study in docs/study.md is designed and pre-registered as a draft but has no participants yet. it needs ethics approval and about 4 pilot participants before the main sample.
+- automated rankings often miss the layer-0 head of a `SelectorWidth` on tracr cases (zero ablation ranks a0.0 10th to 13th on cases 45, 58, 93 and 103). one untested reading is that its mlp half still reads a near-constant signal after the head is zeroed.
+- case 113 has 10 nodes and hidden-k f1 0.18. uniform random inputs are almost never sorted, so the nodes of that branch may hardly move the metric (not checked). a corrupt-input distribution that hits that branch was not tried.
+
 ## status
 
 tool works on cpu for gpt-2 small and InterpBench ioi; 32 tests pass (2026-12-13); pilot run
