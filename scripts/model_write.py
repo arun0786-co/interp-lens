@@ -138,7 +138,7 @@ def snapshot():
             dst = os.path.join(ctx, "results", os.path.relpath(f, ROOT))
             os.makedirs(os.path.dirname(dst), exist_ok=True)
             shutil.copy(f, dst)
-    rules = os.path.expanduser("~/.claude-bridge/skills/natural-writing/SKILL.md")
+    rules = os.path.expanduser(os.environ.get("WRITING_RULES", ""))
     if os.path.exists(rules):
         shutil.copy(rules, os.path.join(ctx, "writing_rules.md"))
     if os.path.isdir(MODELS_DIR):

@@ -72,7 +72,7 @@ naming (rubric in docs/rubric.md) is open.
 
 ## links
 
-- ideas.txt idea 1 and idea 6 (/Users/arun/RESEARCH/ideas.txt).
+- ideas.txt idea 1 and idea 6 (a private list of project ideas).
 - review merge "1 + 6": build the ui only as a front end over idea 6's backend.
 - lookmap (idea 6 repo, not present yet): the `vlm-evidence` view in
   `src/interp_lens/views.py` is the hook. contract: `lookmap.ui_backend()` returns
